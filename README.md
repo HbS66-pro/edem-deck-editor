@@ -8,8 +8,8 @@ Single-deck edits create a backup first; batch mode clones from a template into 
 
 ## What It Solves
 
-- **Manual parameter sweeps burn hours.** A 30-case angle-of-repose calibration, speed sweep, or particle-size matrix means opening, editing, and saving in the EDEM GUI 30 times. This tool turns one CSV or Excel sheet into all 30 decks and a queue script in one command.
-- **Copy-paste edits silently waste compute.** Forget one friction coefficient, miss `enabled=0` on an inactive factory, or leave single-sphere mass stale, and an overnight run is lost. This tool validates numbers, names, and paths up front and updates coupled properties together.
+- **Manual parameter sweeps burn hours.** A 30-case calibration, speed sweep, or size matrix means clicking through the EDEM GUI 30 times. This tool turns one CSV or Excel sheet into all 30 decks and a queue script in one command.
+- **Copy-paste edits leave stale or mismatched parameters.** Forget one friction coefficient, miss `enabled=0`, or leave sphere mass stale, and a whole run is wasted. This tool validates inputs up front and updates coupled properties together.
 - **Headless clusters have no GUI.** Linux HPC nodes cannot open the EDEM creator, and bundled `edempy` (2022.2 and earlier) is read-only post-processing. With only `h5py` and `numpy`, you can edit decks directly on the server and emit `run_batch_edem.sh`.
 - **LLM tool loops drift across large batches.** Dozens of MCP tool calls risk inconsistent parameters. A thin `SKILL.md`, a declarative matrix, and a local CLI finish in under a second.
 
