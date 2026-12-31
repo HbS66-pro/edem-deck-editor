@@ -36,13 +36,20 @@ Also keeps full backward compatibility with legacy two-species ball-mill headers
 """
 import argparse
 import csv
+import math
 import os
 import re
 import shutil
 import sys
 
-import h5py
-import numpy as np
+try:
+    import h5py
+    import numpy as np
+except ImportError as _exc:
+    sys.exit(
+        f"[ERROR] 缺少必需依赖: {_exc.name}\n"
+        f"        请先运行: pip install h5py numpy"
+    )
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -149,11 +156,18 @@ def _is_blank(v):
     return False
 
 
-def _parse_float(v, row_num, code, col_label):
+def _parse_float(v, row_num, code, col_label, positive=False, non_negative=False):
     try:
-        return float(v)
+        val = float(v)
     except (TypeError, ValueError):
         sys.exit(f"[ERROR] 第 {row_num} 行（工况 {code}）列 '{col_label}' 不是有效数字: {v!r}")
+    if not math.isfinite(val):
+        sys.exit(f"[ERROR] 第 {row_num} 行（工况 {code}）列 '{col_label}' 必须是有限数值: {v!r}")
+    if positive and val <= 0:
+        sys.exit(f"[ERROR] 第 {row_num} 行（工况 {code}）列 '{col_label}' 必须大于 0，当前: {val}")
+    if non_negative and val < 0:
+        sys.exit(f"[ERROR] 第 {row_num} 行（工况 {code}）列 '{col_label}' 不能为负数（填 0 表示停用），当前: {val}")
+    return val
 
 
 def parse_header_cell(raw_header, legacy_cfg):
@@ -199,6 +213,14 @@ def parse_header_cell(raw_header, legacy_cfg):
 
 def _read_table_rows(matrix_path, sheet_name=None, data_start_row=2, header_row=None):
     """Read header row and data rows from .csv or .xlsx. Returns (sheet_label, header_row, headers, data_rows)."""
+    if not os.path.exists(matrix_path) or not os.path.isfile(matrix_path):
+        sys.exit(f"[ERROR] 参数矩阵文件不存在: {matrix_path}\n"
+                 f"        请检查 --matrix / --xlsx 路径拼写。")
+    if data_start_row < 1:
+        sys.exit(f"[ERROR] --data-start-row 必须 >= 1，当前: {data_start_row}")
+    if header_row is not None and header_row < 1:
+        sys.exit(f"[ERROR] --header-row 必须 >= 1，当前: {header_row}")
+
     ext = os.path.splitext(matrix_path)[1].lower()
     h_row = header_row or max(1, data_start_row - 1)
 
@@ -213,9 +235,13 @@ def _read_table_rows(matrix_path, sheet_name=None, data_start_row=2, header_row=
             except UnicodeDecodeError:
                 continue
         if rows is None:
-            sys.exit(f"[ERROR] 无法解码表格文件: {matrix_path}")
+            sys.exit(f"[ERROR] 无法解码表格文件: {matrix_path}\n"
+                     f"        请将文件另存为 UTF-8 编码的 CSV 后重试。")
+        if not rows:
+            sys.exit(f"[ERROR] 参数矩阵文件为空: {matrix_path}")
         if h_row > len(rows):
-            sys.exit(f"[ERROR] 表头行 {h_row} 超出文件总行数 {len(rows)}。")
+            sys.exit(f"[ERROR] 表头行 {h_row} 超出文件总行数 {len(rows)}。\n"
+                     f"        可用 --header-row / --data-start-row 调整行号。")
         headers = rows[h_row - 1]
         data_rows = [(idx, rows[idx - 1]) for idx in range(data_start_row, len(rows) + 1)]
         return os.path.basename(matrix_path), h_row, headers, data_rows
@@ -225,13 +251,35 @@ def _read_table_rows(matrix_path, sheet_name=None, data_start_row=2, header_row=
             import openpyxl
         except ImportError:
             sys.exit("[ERROR] 读取 .xlsx 需要 openpyxl，请先安装: pip install openpyxl（或改用 .csv）")
-        wb = openpyxl.load_workbook(matrix_path, data_only=True)
-        ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.active
+        try:
+            wb = openpyxl.load_workbook(matrix_path, data_only=True)
+        except Exception as exc:
+            sys.exit(
+                f"[ERROR] 无法读取 Excel 文件 ({matrix_path}): {exc}\n"
+                f"        请确认文件是未损坏的 .xlsx/.xlsm 格式，或另存为 .csv 重试。"
+            )
+        if sheet_name:
+            if sheet_name not in wb.sheetnames:
+                sys.exit(
+                    f"[ERROR] Excel 文件中找不到工作表 '{sheet_name}'。\n"
+                    f"        可用工作表: {wb.sheetnames}"
+                )
+            ws = wb[sheet_name]
+        else:
+            ws = wb.active
+        if not ws.max_row or h_row > ws.max_row:
+            sys.exit(
+                f"[ERROR] 工作表 '{ws.title}' 为空或表头行 {h_row} 超出总行数 {ws.max_row or 0}。"
+            )
         headers = [ws.cell(h_row, c).value for c in range(1, ws.max_column + 1)]
         data_rows = [
             (r, [ws.cell(r, c).value for c in range(1, ws.max_column + 1)])
             for r in range(data_start_row, ws.max_row + 1)
         ]
+        if not any(v is not None and str(v).strip() for v in headers) and not any(
+            v is not None and str(v).strip() for _, row in data_rows for v in row
+        ):
+            sys.exit(f"[ERROR] 工作表 '{ws.title}' 为空: {matrix_path}")
         return ws.title, h_row, headers, data_rows
 
     sys.exit(f"[ERROR] 不支持的矩阵格式 '{ext}'，仅支持 .csv / .tsv / .xlsx / .xlsm。")
@@ -247,11 +295,14 @@ def load_cases(matrix_path, legacy_cfg, sheet_name=None, data_start_row=2, heade
     parsed_cols = {}
     seen_slots = set()
     raw_headers = {}
+    unknown_headers = []
     for idx, h in enumerate(headers):
         if h is not None and str(h).strip():
             raw_headers[idx + 1] = str(h).strip()
         spec = parse_header_cell(h, legacy_cfg)
         if spec is None:
+            if h is not None and str(h).strip():
+                unknown_headers.append(str(h).strip())
             continue
         slot = (spec['kind'], spec['target'])
         if slot not in seen_slots:
@@ -277,8 +328,11 @@ def load_cases(matrix_path, legacy_cfg, sheet_name=None, data_start_row=2, heade
         for _, s in sorted(parsed_cols.items())
     )
     print(f"[INFO] 识别列 ({len(parsed_cols)}): {shown}")
+    if unknown_headers:
+        print(f"[WARN] 忽略未识别列（请检查是否拼写错误）: {unknown_headers}", file=sys.stderr)
 
     cases = []
+    seen_codes = {}
     for row_num, vals in data_rows:
         code_raw = vals[case_id_col] if case_id_col < len(vals) else None
         if _is_blank(code_raw):
@@ -288,6 +342,9 @@ def load_cases(matrix_path, legacy_cfg, sheet_name=None, data_start_row=2, heade
             continue
         if re.search(r'[\\/:*?"<>|]', code) or code in ('.', '..'):
             sys.exit(f"[ERROR] 第 {row_num} 行 case_id 包含非法路径字符: {code!r}")
+        if code in seen_codes:
+            sys.exit(f"[ERROR] 检测到重复 case_id '{code}'（第 {seen_codes[code]} 行与第 {row_num} 行）。")
+        seen_codes[code] = row_num
 
         case = {
             'code': code,
@@ -325,11 +382,11 @@ def load_cases(matrix_path, legacy_cfg, sheet_name=None, data_start_row=2, heade
                     continue
                 case['ops'].append((kind, target, fval))
             elif kind == 'count':
-                nval = int(round(_parse_float(v, row_num, code, spec['raw'])))
+                nval = int(round(_parse_float(v, row_num, code, spec['raw'], non_negative=True)))
                 case['counts'][target] = nval
                 case['ops'].append(('count', target, nval))
             elif kind == 'mass_kg':
-                mval = _parse_float(v, row_num, code, spec['raw'])
+                mval = _parse_float(v, row_num, code, spec['raw'], non_negative=True)
                 case['masses'][target] = mval
                 case['ops'].append(('mass_kg', target, mval))
             elif kind == 'kin':
@@ -340,24 +397,29 @@ def load_cases(matrix_path, legacy_cfg, sheet_name=None, data_start_row=2, heade
                 case['ops'].append(('gravity', None, str(v).strip()))
             elif kind in ('periodic_x', 'periodic_y', 'periodic_z'):
                 ax = kind.split('_')[1]
-                nv = 1 if int(round(_parse_float(v, row_num, code, spec['raw']))) != 0 else 0
-                case['ops'].append(('periodic', ax, nv))
+                nv_f = _parse_float(v, row_num, code, spec['raw'], non_negative=True)
+                if nv_f not in (0.0, 1.0):
+                    sys.exit(f"[ERROR] 第 {row_num} 行（工况 {code}）列 '{spec['raw']}' 取值只能是 0 或 1，当前: {v!r}")
+                case['ops'].append(('periodic', ax, int(nv_f)))
             elif kind == 'fill_duration':
-                case['fill_duration'] = _parse_float(v, row_num, code, spec['raw'])
+                case['fill_duration'] = _parse_float(v, row_num, code, spec['raw'], positive=True)
             elif kind == 'timestep_s':
-                case['dt_s'] = _parse_float(v, row_num, code, spec['raw'])
+                case['dt_s'] = _parse_float(v, row_num, code, spec['raw'], positive=True)
             elif kind == 'timestep_us':
-                case['dt_s'] = _parse_float(v, row_num, code, spec['raw']) * 1e-6
+                case['dt_s'] = _parse_float(v, row_num, code, spec['raw'], positive=True) * 1e-6
             elif kind == 'cell_size_m':
-                case['cell_size_m'] = _parse_float(v, row_num, code, spec['raw'])
+                case['cell_size_m'] = _parse_float(v, row_num, code, spec['raw'], positive=True)
             elif kind == 'sim_time_s':
-                case['sim_time_s'] = _parse_float(v, row_num, code, spec['raw'])
+                case['sim_time_s'] = _parse_float(v, row_num, code, spec['raw'], positive=True)
             elif kind == 'save_interval_s':
-                case['save_interval_s'] = _parse_float(v, row_num, code, spec['raw'])
+                case['save_interval_s'] = _parse_float(v, row_num, code, spec['raw'], positive=True)
             elif kind == 'track_collisions':
-                case['track_collisions'] = 1 if int(round(_parse_float(v, row_num, code, spec['raw']))) != 0 else 0
+                tc_f = _parse_float(v, row_num, code, spec['raw'], non_negative=True)
+                if tc_f not in (0.0, 1.0):
+                    sys.exit(f"[ERROR] 第 {row_num} 行（工况 {code}）列 '{spec['raw']}' 取值只能是 0 或 1，当前: {v!r}")
+                case['track_collisions'] = int(tc_f)
             elif kind == 'threads':
-                case['threads'] = int(round(_parse_float(v, row_num, code, spec['raw'])))
+                case['threads'] = int(round(_parse_float(v, row_num, code, spec['raw'], positive=True)))
 
         cases.append(case)
     return cases
@@ -379,7 +441,7 @@ def clone_clean_deck(template_dem, dst_dir, case_name):
     shutil.copy2(src_dem, dst_dem)
     shutil.copy2(src_h5, dst_h5)
 
-    with h5py.File(dst_dem, 'a') as fd:
+    with esp.open_h5(dst_dem, 'a', label=dst_dem) as fd:
         fd.attrs['num timesteps'] = np.int32(1)
 
     for ext in ('.dfg', '.efd', '.ess', '.ptf'):
@@ -459,9 +521,7 @@ def _apply_case_to_h5(cd, case, args):
         elif kind == 'periodic':
             esp.set_periodic(cd, [f"{target}={val}"])
         elif kind == 'gravity':
-            vec = [float(x) for x in val.split(',')]
-            if len(vec) != 3:
-                sys.exit(f"[ERROR] 工况 {case['code']} gravity 需要 x,y,z 三个数: {val!r}")
+            vec = esp._parse_vec3(val, f"工况 {case['code']} gravity")
             esp.set_gravity(cd, vec)
 
 
@@ -552,7 +612,15 @@ def _write_queue_scripts(out_dir, generated, args):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description='从 CSV / Excel 参数矩阵批量克隆生成 EDEM 0 秒工况 deck（v0.1.0 通用版）'
+        description='从 CSV / Excel 参数矩阵批量克隆生成 EDEM 0 秒工况 deck（v0.1.0 通用版）',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "常用示例:\n"
+            "  python scripts/edem_batch.py --template ./cases/template.dem --matrix ./cases/matrix.csv \\\n"
+            "      --out-dir ./cases/batch --dry-run\n"
+            "  python scripts/edem_batch.py --template ./cases/template.dem --matrix ./cases/matrix.xlsx \\\n"
+            "      --sheet Sheet1 --out-dir ./cases/batch --shell both\n"
+        ),
     )
     ap.add_argument('--template', required=True, help='已校准好的母版 .dem 路径')
     ap.add_argument('--matrix', '--xlsx', dest='matrix', required=True,
@@ -593,6 +661,17 @@ def main(argv=None):
     ap.add_argument('--dry-run', action='store_true', help='仅预览解析结果，不写磁盘')
     args = ap.parse_args(argv)
 
+    if args.sim_time is not None:
+        esp._parse_number(args.sim_time, '--sim-time', positive=True)
+    if args.save_interval is not None:
+        esp._parse_number(args.save_interval, '--save-interval', positive=True)
+    if args.fill_duration is not None:
+        esp._parse_number(args.fill_duration, '--fill-duration', positive=True)
+    if args.threads is not None and args.threads <= 0:
+        sys.exit(f"[ERROR] --threads 必须为正整数，当前: {args.threads}")
+    if args.grid_factor is not None:
+        esp._parse_number(args.grid_factor, '--grid-factor', non_negative=True)
+
     legacy_cfg = {
         'steel_factory': args.steel_factory,
         'ceramic_factory': args.ceramic_factory,
@@ -610,7 +689,8 @@ def main(argv=None):
         allow = set(args.only)
         cases = [c for c in cases if c['code'] in allow]
     if not cases:
-        sys.exit("[ERROR] 未匹配到任何工况行。")
+        hint = " 请检查 --only 编号是否与表格 case_id 一致。" if args.only else " 请确认表格至少包含一行有效工况数据。"
+        sys.exit(f"[ERROR] 未匹配到任何工况行。{hint}")
 
     print(f"共读取到 {len(cases)} 组工况（母版: {args.template}）：")
     if args.dry_run:
@@ -618,14 +698,21 @@ def main(argv=None):
             print(_format_case_preview(c))
         return
 
+    # Validate template deck once before creating any output directories
+    tpl_dem, _, tpl_h5, _ = esp.find_deck_files(args.template)
+    with esp.open_h5(tpl_dem, 'r', label=tpl_dem):
+        pass
+    with esp.open_h5(tpl_h5, 'r', label=tpl_h5) as tf:
+        esp.get_creator(tf, tpl_h5)
+
     os.makedirs(args.out_dir, exist_ok=True)
     generated = []
 
     for c in cases:
         print(f"\n--- 派生工况 {c['code']} ---")
         dst_dem, dst_h5, dst_dfg = clone_clean_deck(args.template, args.out_dir, c['code'])
-        with h5py.File(dst_h5, 'a') as f:
-            cd = f['CreatorData/0']
+        with esp.open_h5(dst_h5, 'a', label=dst_h5) as f:
+            cd = esp.get_creator(f, dst_h5)
             _apply_case_to_h5(cd, c, args)
             r_min_m = esp.get_active_min_radius(cd)
 

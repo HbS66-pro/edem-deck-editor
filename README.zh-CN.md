@@ -1,46 +1,36 @@
 # edem-deck-editor
 
-**在命令行改 Altair EDEM 仿真 deck，不点 GUI，也不需要前处理 API。**
+[English](README.md)
 
-[English →](README.md)
+在命令行里批量修改 Altair EDEM 2020–2022.2 仿真 deck，不用打开 GUI，也不依赖前处理 API。
+支持单工况精修、只读体检、模板导出，以及从 CSV 或 Excel 矩阵直接派生整批 0 秒工况和求解队列。
+单文件修改默认先备份；批量模式只从母版克隆到新目录，不改原始文件。
 
-一个通用的 agent skill + 两个 Python CLI，用 `h5py` 直接读写 EDEM 的 deck 文件。它最初源自一次球磨机 DEM 参数研究，现已通用化为适用于**任意** EDEM 2020–2022.2 仿真场景的工具：休止角/料仓接触参数标定扫描、单/多物种颗粒研究、滚筒/搅拌器/振动筛改参，以及从 CSV/Excel 矩阵一键派生批量工况与求解队列。
+## 解决什么问题
 
-## 能做什么
+- **参数扫描靠手点太耗时。** 做 30 组休止角标定、转速扫描或粒径对比，传统流程要在 EDEM GUI 里重复打开、改参、另存 30 遍。本工具用一张表一次生成全部工况和排队脚本。
+- **手动复制最容易悄悄改错。** 漏改一个摩擦系数、忘了把停用工厂设成 `enabled=0`，或者没同步单球质量与步长，跑完一晚算力才发现白算。本工具在写入前校验数值、存在性和文件名，并自动联动相关物理量。
+- **无图形界面服务器改不了参数。** Linux HPC 集群通常没有 GUI 可点，自带的 `edempy`（2022.2 及更早版本）又只有后处理只读接口。本工具只靠 `h5py` 和 `numpy`，在无头环境里也能直接改参并产出 `run_batch_edem.sh`。
+- **大模型逐条改工况容易漂移。** 比起把几十组参数拆成多轮 MCP 工具调用，一份薄 `SKILL.md` 加上声明式表格和本地 CLI 可以在一秒内跑完，结果完全可复现。
 
-| 能力 | 值落在哪 | 防呆与联动 |
-|---|---|---|
-| 几何运动学（旋转与通用） | `GeometryGroups/*/Kinematics/*` | `--rpm` / `--speed` + `--geometry` 定向选择 + `--clockwise`；`--kinematic-attr` 保留原 HDF5 dtype 修改平动/振动/起止时间等任意属性 |
-| 颗粒半径 / 缩放 | `ParticleTypes/*/spheres` | 单球按材料密度重算 `raw volume/mass/inertia` 并置 `auto properties=1`；多球等比缩放子球半径与 `pos`，提示求解挂 `--particle-properties` |
-| 工厂（按数量与按质量） | `Factories/*`（`num to create` / `mass to create`） | 传 `0` 自动设 `enabled=0` 安全停用；`--fill-duration` 反推速率；`--list` 报重绑告警 |
-| 材料与接触 | `Materials`、`Interactions` 复合表 | **改材料密度自动联动重算单球质量与惯量**；支持整组 `e,sf,rf` 或单项 `--interaction-e/-sf/-rf`（适合标定扫描） |
-| 周期边界与重力 | `Domain@domain {x,y,z}Periodic`、`@gravity` | 仅在显式传参或表内存在对应列时修改，不静默改动母版 |
-| 接触模型启停 | `PhysicsModels/*/order` | 同步 `enable rolling friction` 属性 |
-| 求解器设置 | `.dfg` 的 `PROCESSOR:GENERAL:*` / `PROCESSOR:WRITE:*` | 时间步、网格、Track Collisions、保存间隔、总时长、线程数；未指定项保留母版原值 |
-| 自动导出矩阵模板 | 任意 `.dem` → 起始 `.csv` | `--export-template-csv` 扫描 deck 自动生成带准确列名的通用 CSV 模板 |
-| 通用批量派生 | `.csv` / `.xlsx` → N 套干净 0 秒 deck | 任意物种/工厂/接触数量；支持生成 Windows `.ps1` 与 Linux/HPC `.sh` 排队脚本 |
+## 安装与常用流程
 
-## 为什么不用 `edempy` 或 MCP Server？
+### 环境要求
 
-- **为什么不用 `edempy`？**
-  - **EDEM ≤ 2022.2**：自带的 `edempy`（2022.1 上是 0.2.0）仅支持后处理只读，没有前处理写入 API，且在 `numpy >= 2.0` 下导入即崩（`numpy.string_` 被移除）。
-  - **EDEM ≥ 2022.3**：Altair 补了官方 Deck Editing API（`Deck(..., mode='w')`）。如果你在新版本上，优先用官方契约。
-  - **两者之间**：本工具直接写 EDEM 自己写的文件——`_data/0.h5`（`CreatorData/0`）与同名 `.dfg`（`KEYPATHVALUE` 纯文本）。
-- **为什么用 Skill + 确定性 CLI 而不是 MCP Server？**
-  - MCP Server 每轮对话都会向模型注入完整工具 Schema，不跑 EDEM 时也在付待机 token；如果让大模型逐个调工具改 20–100 组工况，多轮上下文会耗掉几十万 token 且容易参数漂移。
-  - 薄 `SKILL.md` + 声明式 CSV/Excel 表 + 本地确定性 CLI，1 秒内稳定派生整批工况，token 消耗省 95% 以上且 100% 可复现。
+- Python 3.8+
+- 必需依赖：`h5py`、`numpy`
+- 可选依赖：`openpyxl`（仅读取 `.xlsx` / `.xlsm` 矩阵时需要，读 `.csv` / `.tsv` 不需要）
+- 求解依赖：本工具从不启动 GUI；真正运行求解仍需本地已授权的 Altair EDEM（2020–2022.2）
 
-## 安装
-
-Python 3.8+。
+### 安装依赖
 
 ```bash
 pip install h5py numpy
-# 可选：只有读取 .xlsx 矩阵时需要 openpyxl（读 .csv 零额外依赖）
+# 可选：读取 .xlsx 矩阵时再装
 pip install openpyxl
 ```
 
-想让生成的批处理队列脚本自动定位求解器，设一次 `EDEM_BIN` 环境变量：
+如希望生成的队列脚本自动指向求解器，设置一次 `EDEM_BIN`：
 
 ```powershell
 # Windows PowerShell
@@ -48,19 +38,45 @@ $env:EDEM_BIN = Join-Path $env:ProgramFiles "Altair\2022.1\EDEM\bin\edem.exe"
 ```
 
 ```bash
-# Linux / HPC 集群
+# Linux / HPC
 export EDEM_BIN="/opt/altair/2022.1/edem/bin/edem"
 ```
 
-## 用法
+### 最小可用流程
 
-### 1. 体检任意 deck（只读）
+1. 只读查看母版参数、文件版本和潜在重绑告警：
 
 ```bash
 python scripts/edem_set_param.py ./cases/template.dem --list
 ```
 
-### 2. 修改单个工况
+2. 按母版结构导出起始 CSV 矩阵，填好要扫的列：
+
+```bash
+python scripts/edem_set_param.py ./cases/template.dem --export-template-csv ./cases/matrix.csv
+```
+
+预期输出：`[OK] 已根据 deck 导出通用参数矩阵模板: ./cases/matrix.csv (N 列)`。
+
+3. 先 `--dry-run` 预演解析结果，确认无误再生成 0 秒工况与队列脚本：
+
+```bash
+python scripts/edem_batch.py \
+    --template ./cases/template.dem \
+    --matrix ./cases/matrix.csv \
+    --out-dir ./cases/batch \
+    --dry-run
+
+python scripts/edem_batch.py \
+    --template ./cases/template.dem \
+    --matrix ./cases/matrix.csv \
+    --out-dir ./cases/batch \
+    --shell both
+```
+
+预期输出：预演打印每组工况的 `[DRY]` 参数摘要且不写磁盘；正式运行在 `./cases/batch/<case_id>/` 下生成干净 0 秒 deck，并写出 `run_batch_edem.ps1` 与 `run_batch_edem.sh`。
+
+### 修改单个工况
 
 ```bash
 python scripts/edem_set_param.py ./cases/case.dem \
@@ -71,87 +87,81 @@ python scripts/edem_set_param.py ./cases/case.dem \
     --timestep 5e-6
 ```
 
-### 3. 从母版自动导出参数模板并批量派生
+单文件模式默认原地修改，改前会把 `.dem`、`0.h5` 和 `.dfg` 备份到 `<deck 目录>/_edem_backup/<deck>_<时间戳>/`。传 `--no-backup` 可跳过备份。
+
+### 矩阵列名与示例
+
+除 `case_id` 外，其余列按需填写：
+
+- 标识：`case_id`（必填）、`case_type` 或 `notes`（可选）
+- 运动学：`rpm` / `rpm:<几何>`、`speed_rad` / `speed_rad:<几何>`、`kin:<几何>:<属性>`
+- 颗粒尺寸：`d_mm:<目标>`、`r_m:<目标>`、`scale:<目标>`（空白或 `<= 0` 自动跳过）
+- 工厂：`count:<工厂>`、`mass_kg:<工厂>`、`rate:<工厂>`、`fill_duration_s`
+- 材料与接触：`density:<材料>`、`shear:<材料>`、`poisson:<材料>`、`interaction:<A~B>`、`e:<A~B>`、`sf:<A~B>`、`rf:<A~B>`
+- 域与求解器：`periodic_x`、`periodic_y`、`periodic_z`、`gravity`、`timestep_s`、`timestep_us`、`cell_size_m`、`sim_time_s`、`save_interval_s`、`track_collisions`、`threads`
+
+开箱即用的示例矩阵：
+
+- [`examples/contact_calibration.csv`](examples/contact_calibration.csv)：摩擦系数和恢复系数标定扫描
+- [`examples/single_species_sweep.csv`](examples/single_species_sweep.csv)：单物种转速、粒径与给料质量扫描
+- [`examples/cases.example.csv`](examples/cases.example.csv)：双介质磨机矩阵（含单介质 `count=0` 验证行）
+
+旧入口 `scripts/edem_batch_from_xlsx.py` 和旧版双介质中英文表头继续可用。
+
+## 功能总览
+
+| 能力 | 典型入口 / 列名 | 安全与联动规则 |
+|---|---|---|
+| 体检与模板导出 | `--list`、`--list-models`、`--export-template-csv` | 只读检查 `file_version`、运动学、重绑风险与 `.dfg`；导出准确列名模板 |
+| 旋转与通用运动学 | `--rpm`、`--speed`、`--geometry`、`--clockwise`、`--kinematic-attr` | 多转动件必须指定 `--geometry`；修改任意属性时保留原 HDF5 dtype |
+| 颗粒缩放与质量惯量 | `--radius`、`--diameter-mm`、`--scale`、`--radius-material` | 单球按密度重算体积、质量与惯量；多球等比缩放子球半径与 `pos` |
+| 工厂控制 | `--ball-count`、`--factory-mass`、`--factory-rate`、`--fill-duration` | 填 `0` 自动置 `enabled=0` 安全停用；负数直接报错 |
+| 材料与接触参数 | `--material-*`、`--interaction`、`--interaction-e/-sf/-rf` | 改密度自动同步单球质量与惯量；支持 `A~B` 双向匹配与单项覆盖 |
+| 域、重力与物理模型 | `--periodic`、`--gravity`、`--model-enable`、`--model-disable` | 未显式传参或未建列时保留母版原值，不静默改动 |
+| 求解器与批量队列 | `--timestep`、`--cell-size`、`--sim-time`、`--shell`、`--gpu` | `num timesteps` 归 `1`；默认 `--grid-factor 2.5`，自定义 `cell_size_m` 时省略 `-g` |
+
+## 常见报错
+
+- **`找不到数据文件: ..._data/0.h5`**：只复制了 `.dem` 没复制同名 `_data` 文件夹，或改了前缀。请确保 `<name>.dem` 与 `<name>_data/0.h5` 同名同目录。
+- **`无法读取 HDF5 文件` / `缺少 'CreatorData/0'`**：文件损坏、传输截断，或正被 EDEM 占用。关闭占用进程后重试；已损坏则从 `_edem_backup/` 恢复。
+- **`读取 .xlsx 需要 openpyxl`**：当前环境只装了 `h5py` 和 `numpy`。运行 `pip install openpyxl`，或把表格另存为 UTF-8 `.csv`。
+- **`Excel 文件中找不到工作表`**：`--sheet` 名称拼写错误。对照报错列出的可用工作表名修正，或去掉 `--sheet` 使用活动表。
+- **`检测到多个 Linear Rotation 几何`**：场景中有多个转动件且未指定目标。先 `--list` 查几何名，再传 `--geometry <名称>` 或在表头写 `rpm:<名称>`。
+- **`未识别到 case_id` / `未识别到任何有效参数列`**：表头不在第一行，或列名有拼写错误。用 `--header-row` 与 `--data-start-row` 指定行号，并核对 `[WARN]` 提示。
+
+## 工作机制与边界
+
+### 底层读写机制
+
+- **为什么不直接用 `edempy`？** EDEM 2022.2 及更早版本自带的 `edempy`（2022.1 上是 `0.2.0`）只有后处理只读接口，且在 `numpy >= 2.0` 下会因 `numpy.string_` 移除而无法导入。若你使用 EDEM 2022.3 及更新版本，建议优先用官方 `Deck(..., mode='w')` API。
+- **直接写原生文件。** 本工具用 `h5py` 与 `numpy` 直接修改 `_data/0.h5` 中的 `CreatorData/0`。覆盖 `GeometryGroups/*/Kinematics/*`、`ParticleTypes/*/spheres`、`Factories/*`、`Materials`、`Interactions`、`Domain` 和 `PhysicsModels/*/order`。同时更新同名 `.dfg` 的 `PROCESSOR:GENERAL:*` 与 `PROCESSOR:WRITE:*`。
+- **单球与多球属性。** 单球改尺寸或密度时会重算 `raw volume`、`raw mass`、`raw inertia` 并置 `auto properties=1`。多球缩放会同步更新子球半径与局域 `pos`，但重叠球团的真实质量惯量需在求解时加 `--particle-properties`（生成队列已默认附加）。
+- **退出码与错误处理。** 成功返回 `0`；参数校验、文件缺失、HDF5 损坏、表头或数值非法均在 stderr 打印 `[ERROR]` 与处理提示并返回 `1`，不抛裸 Traceback。`argparse` 选项错误返回 `2`。
+
+### 已知限制
+
+- 实测基线为 **EDEM 2022.1**（HDF5 `file version = 2622234`，`.dfg` `file-version = 30.0.3`）。`--list` 会报告 `file_version` 并提醒未实测版本。
+- 暂不支持多面体顶点网格缩放。
+- JKR、Bonding V2、液桥等扩展接触模型参数存放在独立插件组中，不在基础 `Interactions` 表内，暂不支持。
+- `.dem`、`0.h5` 和 `.dfg` 键名属于 Altair 内部格式。在未实测版本上写入前先执行 `--list`，并保留 `_edem_backup/` 备份。
+- 工具只读写你本地已有的仿真文件，求解仍需合法的 Altair EDEM 授权。
+
+## 目录结构、测试与许可
+
+```text
+SKILL.md                         给 agent 使用的通用技能说明（无宿主绑定）
+scripts/edem_set_param.py        单 deck 体检、改参与 CSV 模板导出
+scripts/edem_batch.py            CSV/XLSX 矩阵批量派生 deck 与求解队列
+scripts/edem_batch_from_xlsx.py  旧版兼容入口（委托给 edem_batch.py）
+examples/                        示例矩阵（接触标定、单物种、双介质）
+tests/test_edem_deck_editor.py   合成 HDF5 与 .dfg 核心回归测试
+tests/test_cli_boundaries.py     edem_batch_from_xlsx.py 直测与 CLI 边界测试
+```
+
+运行测试无需安装 EDEM：
 
 ```bash
-# 根据你的 deck 自动生成带准确工厂名/颗粒名/接触对名的 CSV 模板
-python scripts/edem_set_param.py ./cases/template.dem --export-template-csv ./cases/matrix.csv
-
-# 先 dry-run 预览解析结果（支持 .csv 和 .xlsx）
-python scripts/edem_batch.py \
-    --template ./cases/template.dem \
-    --matrix ./cases/matrix.csv \
-    --out-dir ./cases/batch \
-    --dry-run
-
-# 实际派生 0 秒工况并同时生成 Windows (.ps1) 和 Linux (.sh) 求解队列
-python scripts/edem_batch.py \
-    --template ./cases/template.dem \
-    --matrix ./cases/matrix.csv \
-    --out-dir ./cases/batch \
-    --shell both
+python -m pytest tests -v
 ```
 
-### 声明式矩阵列名协议
-
-除 `case_id` 外，其余列均按需选用——只写你要扫描的参数即可：
-
-- `case_id`（必填）、`case_type`（可选备注）
-- `rpm` / `rpm:<几何名>`、`speed_rad` / `speed_rad:<几何名>`、`kin:<几何名>:<属性名>`
-- `d_mm:<颗粒或材料>`、`r_m:<目标>`、`scale:<目标>`（空白或 `<= 0` 安全跳过，不会在单物种验证组报错）
-- `count:<工厂名>`、`mass_kg:<工厂名>`、`rate:<工厂名>`、`fill_duration_s`
-- `density:<材料>`、`shear:<材料>`、`poisson:<材料>`
-- `interaction:<A~B>`（`e,sf,rf`）或单项 `e:<A~B>`、`sf:<A~B>`、`rf:<A~B>`
-- `periodic_x`、`periodic_y`、`periodic_z`、`gravity`
-- `timestep_s`、`timestep_us`、`cell_size_m`、`sim_time_s`、`save_interval_s`、`track_collisions`、`threads`
-
-开箱即用的示例矩阵见 `examples/`：
-- [`examples/contact_calibration.csv`](examples/contact_calibration.csv) — 摩擦系数/恢复系数标定扫描
-- [`examples/single_species_sweep.csv`](examples/single_species_sweep.csv) — 单物种转速/粒径/给料质量扫描
-- [`examples/cases.example.csv`](examples/cases.example.csv) — 双介质磨机矩阵（含单介质 `count=0` 验证行）
-
-旧版双介质球磨机中文/英文表头及旧入口 `scripts/edem_batch_from_xlsx.py` 保持 100% 向后兼容。
-
-## 输出
-
-- 单文件模式原地修改，改前自动备份到 `<deck 目录>/_edem_backup/<deck>_<时间戳>/`（`.dem`、`0.h5`、`.dfg`）；`--no-backup` 可关。
-- 批量模式输出 `--out-dir/<工况>/<工况>.dem` + `<工况>_data/0.h5` + 同名 `.dfg`/侧车文件（`num timesteps` 重置为 `1`），以及 `run_batch_edem.ps1` 和/或 `run_batch_edem.sh`。
-
-## 上游依赖
-
-| 依赖 | 用途 |
-|---|---|
-| `h5py` | 读写 `0.h5` / `.dem` |
-| `numpy` | 复合 dataset 整表往返 |
-| `openpyxl` | 可选，仅读取 `.xlsx` 时需要 |
-| Altair EDEM（2020–2022.2） | 运行求解。本工具从不启动 GUI。 |
-
-## 仓库结构
-
-```
-SKILL.md                         给 agent 读的通用技能说明（零宿主绑定）
-scripts/edem_set_param.py        单 deck 体检、修改与 CSV 模板导出
-scripts/edem_batch.py            通用 CSV/XLSX 矩阵 → N 套 deck + .ps1/.sh 队列
-scripts/edem_batch_from_xlsx.py  向后兼容入口（委托给 edem_batch.py）
-examples/                        示例矩阵（接触标定 / 单物种 / 双介质）
-tests/test_edem_deck_editor.py   纯合成 HDF5 + .dfg 回归测试套件（无需安装 EDEM）
-```
-
-运行本地回归测试：
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-## 边界
-
-实测基线 **EDEM 2022.1**（HDF5 `file version = 2622234`，`.dfg` `file-version = 30.0.3`）。`--list` 会显示 `file_version` 并对未实测版本发出提醒。
-
-- **多球/多面体质量惯量**：多球缩放会同步等比缩放子球半径与局域 `pos`，但重叠球团的真实质量与惯量张量需求解时挂 `--particle-properties` 由内核复算（自动生成的排队脚本已默认启用）。暂不支持多面体顶点网格缩放。
-- **扩展接触模型插件**：JKR、Bonding V2、液桥等参数存放在独立插件组，不在基础 `Interactions` 表中，暂不支持。
-- **格式是逆向的**：`file version` 和 `.dfg` 键是 Altair 内部格式，不是公开契约。在陌生版本写入前先 `--list` 核对并留着自动备份。
-- 工具只读写你自己已有的本地仿真文件。跑求解仍需合法的 Altair EDEM 授权。
-
-## 许可
-
-MIT，见 [LICENSE](LICENSE)。
+开源协议为 MIT，见 [LICENSE](LICENSE)。

@@ -33,8 +33,14 @@ import os
 import shutil
 import sys
 
-import h5py
-import numpy as np
+try:
+    import h5py
+    import numpy as np
+except ImportError as _exc:
+    sys.exit(
+        f"[ERROR] 缺少必需依赖: {_exc.name}\n"
+        f"        请先运行: pip install h5py numpy"
+    )
 
 # Relax console encoding error handling on Windows GBK terminals so Unicode markers
 # never crash stdout/stderr while keeping Chinese text readable.
@@ -49,13 +55,59 @@ TESTED_FILE_VERSIONS = {2622234}  # Altair EDEM 2022.1
 
 # ---------------------------------------------------------------- Paths & backup
 
+def open_h5(path, mode='r', label=None):
+    """Open an HDF5 file and exit cleanly with a fix hint if corrupt or unreadable."""
+    desc = label or path
+    try:
+        return h5py.File(path, mode)
+    except OSError as exc:
+        sys.exit(
+            f"[ERROR] 无法读取 HDF5 文件 ({desc}): {exc}\n"
+            f"        请确认文件未损坏且未被 EDEM 占用；若已损坏，可从 _edem_backup/ 恢复。"
+        )
+
+
+def get_creator(h5_file, h5_path):
+    """Return CreatorData/0 group or exit cleanly if missing."""
+    if 'CreatorData/0' not in h5_file:
+        sys.exit(
+            f"[ERROR] 0.h5 缺少 'CreatorData/0' 数据组: {h5_path}\n"
+            f"        该文件可能不是有效的 EDEM 初始帧文件，请用 --list 核对或从 _edem_backup/ 恢复。"
+        )
+    return h5_file['CreatorData/0']
+
+
+def _parse_number(val_str, label, positive=False, non_negative=False):
+    """Parse a finite float with optional positivity constraints."""
+    try:
+        val = float(val_str)
+    except (TypeError, ValueError):
+        sys.exit(f"[ERROR] {label} 不是有效数字: {val_str!r}")
+    if not math.isfinite(val):
+        sys.exit(f"[ERROR] {label} 必须是有限数值，当前: {val_str!r}")
+    if positive and val <= 0:
+        sys.exit(f"[ERROR] {label} 必须大于 0，当前: {val}")
+    if non_negative and val < 0:
+        sys.exit(f"[ERROR] {label} 不能为负数，当前: {val}")
+    return val
+
+
+def _parse_vec3(val_str, label):
+    """Parse an 'x,y,z' string into a list of 3 finite floats."""
+    parts = [p.strip() for p in str(val_str).split(',')]
+    if len(parts) != 3:
+        sys.exit(f"[ERROR] {label} 需要 3 个逗号分隔数字（如 0,-9.81,0），当前: {val_str!r}")
+    return [_parse_number(p, f"{label} 第{i + 1}项") for i, p in enumerate(parts)]
+
+
 def find_deck_files(deck_path):
     """Resolve (.dem, _data dir, _data/0.h5, sibling .dfg) from a .dem path."""
     deck_path = os.path.abspath(deck_path)
     if not deck_path.lower().endswith('.dem'):
         deck_path += '.dem'
     if not os.path.exists(deck_path):
-        sys.exit(f"[ERROR] deck 文件不存在: {deck_path}")
+        sys.exit(f"[ERROR] deck 文件不存在: {deck_path}\n"
+                 f"        请检查路径拼写，并确保传入的是 .dem 文件。")
     base = deck_path[:-4]
     data_dir = base + '_data'
     h5_path = os.path.join(data_dir, '0.h5')
@@ -292,13 +344,13 @@ def update_dfg(dfg_path, updates):
 
 def cmd_list(deck_path):
     deck_path, data_dir, h5_path, dfg_path = find_deck_files(deck_path)
-    with h5py.File(deck_path, 'r') as fd:
+    with open_h5(deck_path, 'r', label=deck_path) as fd:
         num_ts = int(fd.attrs.get('num timesteps', 1))
         file_ver = int(fd.attrs.get('current file version', 0))
     extra_h5 = [x for x in os.listdir(data_dir) if x.endswith('.h5') and x != '0.h5']
 
-    with h5py.File(h5_path, 'r') as f:
-        cd = f['CreatorData/0']
+    with open_h5(h5_path, 'r', label=h5_path) as f:
+        cd = get_creator(f, h5_path)
         print("======== EDEM Deck 参数一览 (v0.1.0) ========")
         ver_note = "已验证基线 ✅" if file_ver in TESTED_FILE_VERSIONS else "未实测版本 ⚠️ 写入前请保留备份并核对"
         print(f"[文件状态] file_version={file_ver} ({ver_note}) | num_timesteps={num_ts}, 历史分片数={len(extra_h5)} "
@@ -429,8 +481,8 @@ def export_template_csv(deck_path, out_csv):
     cols = ['case_id', 'case_type']
     row = {'case_id': 'BASE', 'case_type': 'baseline'}
 
-    with h5py.File(h5_path, 'r') as f:
-        cd = f['CreatorData/0']
+    with open_h5(h5_path, 'r', label=h5_path) as f:
+        cd = get_creator(f, h5_path)
 
         # Rotating geometries
         rotations = [it for it in list_kinematics(cd) if it[4] == 'Linear Rotation']
@@ -556,14 +608,15 @@ def set_kinematic_attr(creator, specs):
             sys.exit(f"[ERROR] 运动学 '{gname}/{kname}' 不含属性 '{attr_name}'。可用属性: {sorted(kn.attrs.keys())}")
         old = kn.attrs[attr_name]
         if isinstance(old, np.ndarray):
-            parts = [float(x) for x in val_str.split(',')]
-            if len(parts) != old.size:
-                sys.exit(f"[ERROR] 属性 '{attr_name}' 需要 {old.size} 个分量，当前收到 {len(parts)} 个。")
+            raw_parts = [x.strip() for x in val_str.split(',')]
+            if len(raw_parts) != old.size:
+                sys.exit(f"[ERROR] 属性 '{attr_name}' 需要 {old.size} 个分量，当前收到 {len(raw_parts)} 个。")
+            parts = [_parse_number(x, f"运动学属性 '{gname}/{kname}:{attr_name}'") for x in raw_parts]
             new_val = np.array(parts, dtype=old.dtype).reshape(old.shape)
         elif isinstance(old, (np.uint8, np.int32, np.int64, np.uint32, int)):
-            new_val = type(old)(int(float(val_str)))
+            new_val = type(old)(int(round(_parse_number(val_str, f"运动学属性 '{gname}/{kname}:{attr_name}'"))))
         elif isinstance(old, (np.floating, float)):
-            new_val = type(old)(float(val_str))
+            new_val = type(old)(_parse_number(val_str, f"运动学属性 '{gname}/{kname}:{attr_name}'"))
         elif isinstance(old, (bytes, np.bytes_)):
             new_val = np.bytes_(val_str.encode('utf-8'))
         else:
@@ -580,11 +633,11 @@ def set_ball_count(creator, specs, fill_duration=None):
         name = name.strip()
         if not sep or name not in factories:
             sys.exit(f"[ERROR] 找不到工厂 '{name}'。可用工厂: {list(factories)}")
-        num = int(round(float(num_str)))
+        num = int(round(_parse_number(num_str, f"工厂 '{name}' 数量（填 0 表示停用）", non_negative=True)))
         _, node = factories[name]
         old_num = int(node.attrs.get('num to create', 0))
         old_en = int(node.attrs.get('enabled', 1))
-        if num <= 0:
+        if num == 0:
             node.attrs['enabled'] = np.uint8(0)
             node.attrs['unlimited'] = np.uint8(0)
             print(f"[OK] 工厂 '{name}' 设 0 颗 -> 安全停用 (enabled: {old_en} -> 0, 保留原 num={old_num})")
@@ -609,11 +662,11 @@ def set_factory_mass(creator, specs, fill_duration=None):
         name = name.strip()
         if not sep or name not in factories:
             sys.exit(f"[ERROR] 找不到工厂 '{name}'。可用工厂: {list(factories)}")
-        mass = float(mass_str)
+        mass = _parse_number(mass_str, f"工厂 '{name}' 质量 kg（填 0 表示停用）", non_negative=True)
         _, node = factories[name]
         old_mass = float(node.attrs.get('mass to create', 0.0))
         old_en = int(node.attrs.get('enabled', 1))
-        if mass <= 0:
+        if mass == 0:
             node.attrs['enabled'] = np.uint8(0)
             node.attrs['unlimited'] = np.uint8(0)
             print(f"[OK] 工厂 '{name}' 设 0 kg -> 安全停用 (enabled: {old_en} -> 0, 保留原 mass={old_mass})")
@@ -638,9 +691,7 @@ def set_factory_rate(creator, specs):
         name = name.strip()
         if not sep or name not in factories:
             sys.exit(f"[ERROR] 找不到工厂 '{name}'。可用工厂: {list(factories)}")
-        rate = float(rate_str)
-        if rate <= 0:
-            sys.exit(f"[ERROR] 工厂 '{name}' creation rate 必须大于 0，当前: {rate}")
+        rate = _parse_number(rate_str, f"工厂 '{name}' creation rate", positive=True)
         _, node = factories[name]
         old_r = float(node.attrs.get('creation rate', 0.0))
         node.attrs['creation rate'] = np.float64(rate)
@@ -653,8 +704,10 @@ def set_factory_type(creator, specs):
     valid_names = {_dec(pt[pk].attrs.get('name', b'')) for pk in pt.keys()}
     factories = {fk: (gk, fg) for gk, fk, fg in list_factories(creator)}
     for spec in specs:
-        fname, _, pname = spec.partition('=')
+        fname, sep, pname = spec.partition('=')
         fname, pname = fname.strip(), pname.strip()
+        if not sep:
+            sys.exit(f"[ERROR] --factory-type 格式应为 '工厂名=颗粒名'，当前: {spec!r}")
         if fname not in factories:
             sys.exit(f"[ERROR] 找不到工厂 '{fname}'。可用工厂: {list(factories)}")
         if pname not in valid_names:
@@ -713,9 +766,7 @@ def set_radius(creator, radius_m, target_filter=None):
     - Multi-sphere: scales all child sphere radii and local pos proportionally by
       (radius_m / max_old_radius) and advises solving with --particle-properties.
     """
-    r_new = float(radius_m)
-    if r_new <= 0:
-        sys.exit(f"[ERROR] 颗粒半径必须大于 0，当前输入: {r_new}")
+    r_new = _parse_number(radius_m, '颗粒半径', positive=True)
     dens_map = get_material_densities(creator)
     for _, pname, mname, p in _iter_matching_particles(creator, target_filter):
         spheres = p['spheres']
@@ -750,9 +801,7 @@ def set_radius(creator, radius_m, target_filter=None):
 
 def set_scale(creator, factor, target_filter=None):
     """Uniformly scale single-sphere or multi-sphere particle size by factor (>0)."""
-    f_val = float(factor)
-    if f_val <= 0:
-        sys.exit(f"[ERROR] 缩放因子必须大于 0，当前输入: {f_val}")
+    f_val = _parse_number(factor, '缩放因子', positive=True)
     dens_map = get_material_densities(creator)
     for _, pname, mname, p in _iter_matching_particles(creator, target_filter):
         spheres = p['spheres']
@@ -792,7 +841,13 @@ def set_materials(creator, specs, field):
             sys.exit(f"[ERROR] 找不到材料 '{name}'。可用材料: {names}")
         idx = names.index(name)
         old = data[idx][field]
-        new_v = float(val)
+        new_v = _parse_number(
+            val,
+            f"材料 '{name}' {field}",
+            positive=(field in ('density', 'shearMod')),
+        )
+        if field == 'poisson' and not (-1.0 < new_v < 0.5):
+            sys.exit(f"[ERROR] 材料 '{name}' poisson 须位于 (-1, 0.5) 范围内，当前: {new_v}")
         data[field][idx] = new_v
         print(f"[OK] 材料 '{name}' {field}: {old} -> {new_v}")
         if field == 'density':
@@ -837,7 +892,12 @@ def set_interactions(creator, specs):
         key = key.strip()
         if not sep:
             sys.exit(f"[ERROR] --interaction 格式应为 'A~B=e,sf,rf'，当前: {spec!r}")
-        r, sf, rf = [float(x) for x in vals.split(',')]
+        raw_parts = [x.strip() for x in vals.split(',')]
+        if len(raw_parts) != 3:
+            sys.exit(f"[ERROR] --interaction '{key}' 需要 'e,sf,rf' 三个逗号分隔数值，当前: {vals!r}")
+        r = _parse_number(raw_parts[0], f"接触 '{key}' restitution", non_negative=True)
+        sf = _parse_number(raw_parts[1], f"接触 '{key}' staticFriction", non_negative=True)
+        rf = _parse_number(raw_parts[2], f"接触 '{key}' rollingFriction", non_negative=True)
         hit_idx = _find_interaction_idx(keys, key)
         if hit_idx is None:
             sys.exit(f"[ERROR] 找不到接触对 '{key}'。可用接触对: {keys}")
@@ -862,7 +922,7 @@ def set_interaction_field(creator, specs, field):
         if hit_idx is None:
             sys.exit(f"[ERROR] 找不到接触对 '{key}'。可用接触对: {keys}")
         old_v = float(data[field][hit_idx])
-        new_v = float(val_s)
+        new_v = _parse_number(val_s, f"接触 '{key}' {field}", non_negative=True)
         data[field][hit_idx] = new_v
         print(f"[OK] 接触 '{keys[hit_idx]}' {field}: {old_v} -> {new_v}")
     inter[...] = data
@@ -888,7 +948,10 @@ def set_periodic(creator, specs):
         if not sep or ax not in axis_map:
             sys.exit(f"[ERROR] --periodic 格式须为 x/y/z=0|1，当前: '{spec}'")
         attr_name = axis_map[ax]
-        nv = 1 if int(float(val_s)) != 0 else 0
+        nv_f = _parse_number(val_s, f"--periodic {ax}", non_negative=True)
+        if nv_f not in (0.0, 1.0):
+            sys.exit(f"[ERROR] --periodic '{spec}' 取值只能是 0 或 1。")
+        nv = int(nv_f)
         old = int(d.get(attr_name, 0))
         d[attr_name] = np.uint8(nv)
         print(f"[OK] 周期边界 {attr_name}: {old} -> {nv}")
@@ -962,7 +1025,7 @@ def reset_deck_to_zero(deck_path, data_dir):
         if fn.endswith('.h5') and fn != '0.h5':
             os.remove(os.path.join(data_dir, fn))
             removed += 1
-    with h5py.File(deck_path, 'a') as fd:
+    with open_h5(deck_path, 'a', label=deck_path) as fd:
         old_ts = int(fd.attrs.get('num timesteps', 1))
         fd.attrs['num timesteps'] = np.int32(1)
     print(f"[OK] 已重置为 0 秒初始态: 清理旧时间步分片 {removed} 个, num_timesteps {old_ts} -> 1")
@@ -971,7 +1034,17 @@ def reset_deck_to_zero(deck_path, data_dir):
 # ---------------------------------------------------------------- CLI entrypoint
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='EDEM deck 参数修改工具 v0.1.0（通用前处理 + .dfg 自动化）')
+    ap = argparse.ArgumentParser(
+        description='EDEM deck 参数修改工具 v0.1.0（通用前处理 + .dfg 自动化）',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "常用示例:\n"
+            "  python scripts/edem_set_param.py ./cases/template.dem --list\n"
+            "  python scripts/edem_set_param.py ./cases/template.dem --export-template-csv ./cases/matrix.csv\n"
+            "  python scripts/edem_set_param.py ./cases/case.dem --geometry Drum --rpm 40 --clockwise \\\n"
+            "      --diameter-mm 18 --radius-material Ore --interaction-sf \"Ore~Wall=0.45\" --timestep 5e-6\n"
+        ),
+    )
     ap.add_argument('deck', help='.dem 文件路径')
     ap.add_argument('--list', action='store_true', help='列出当前所有参数（含文件版本、全部运动学、周期边界与 .dfg）')
     ap.add_argument('--list-models', action='store_true', help='列出接触模型类别、可用模型与启用顺序')
@@ -1038,6 +1111,18 @@ def main(argv=None):
     size_flags = sum(x is not None for x in (args.radius, args.diameter_mm, args.scale))
     if size_flags > 1:
         sys.exit("[ERROR] --radius / --diameter-mm / --scale 每次只能指定一个。")
+    if args.fill_duration is not None:
+        _parse_number(args.fill_duration, '--fill-duration', positive=True)
+    if args.timestep is not None:
+        _parse_number(args.timestep, '--timestep', positive=True)
+    if args.cell_size is not None:
+        _parse_number(args.cell_size, '--cell-size', positive=True)
+    if args.save_interval is not None:
+        _parse_number(args.save_interval, '--save-interval', positive=True)
+    if args.sim_time is not None:
+        _parse_number(args.sim_time, '--sim-time', positive=True)
+    if args.threads is not None and args.threads <= 0:
+        sys.exit(f"[ERROR] --threads 必须为正整数，当前: {args.threads}")
 
     deck_path, data_dir, h5_path, dfg_path = find_deck_files(args.deck)
 
@@ -1046,13 +1131,19 @@ def main(argv=None):
         return
 
     if args.list_models:
-        with h5py.File(h5_path, 'r') as f:
-            list_physics_models(f['CreatorData/0'])
+        with open_h5(h5_path, 'r', label=h5_path) as f:
+            list_physics_models(get_creator(f, h5_path))
         return
 
     if args.export_template_csv:
         export_template_csv(deck_path, args.export_template_csv)
         return
+
+    # Pre-validate HDF5 readability before creating a backup or mutating anything
+    with open_h5(deck_path, 'r', label=deck_path):
+        pass
+    with open_h5(h5_path, 'r', label=h5_path) as f:
+        get_creator(f, h5_path)
 
     if not args.no_backup:
         backup(deck_path, h5_path, dfg_path)
@@ -1060,8 +1151,8 @@ def main(argv=None):
     if args.reset_zero:
         reset_deck_to_zero(deck_path, data_dir)
 
-    with h5py.File(h5_path, 'a') as f:
-        cd = f['CreatorData/0']
+    with open_h5(h5_path, 'a', label=h5_path) as f:
+        cd = get_creator(f, h5_path)
         if args.speed is not None:
             set_speed_rad(cd, args.speed, geom_filter=args.geometry)
         if args.rpm is not None:
@@ -1097,23 +1188,25 @@ def main(argv=None):
         if args.interaction_rf:
             set_interaction_field(cd, args.interaction_rf, 'rollingFriction')
         if args.domain_min or args.domain_max:
-            mn = [float(x) for x in args.domain_min.split(',')] if args.domain_min else None
-            mx = [float(x) for x in args.domain_max.split(',')] if args.domain_max else None
+            mn = _parse_vec3(args.domain_min, '--domain-min') if args.domain_min else None
+            mx = _parse_vec3(args.domain_max, '--domain-max') if args.domain_max else None
             set_domain(cd, mn, mx)
         if args.periodic:
             set_periodic(cd, args.periodic)
         if args.gravity:
-            vec = [float(x) for x in args.gravity.split(',')]
-            if len(vec) != 3:
-                sys.exit("[ERROR] --gravity 需要 x,y,z 三个数，如 0,-9.81,0")
+            vec = _parse_vec3(args.gravity, '--gravity')
             set_gravity(cd, vec)
         if args.model_enable:
             for item in args.model_enable:
-                cat, _, name = item.partition('=')
+                cat, sep, name = item.partition('=')
+                if not sep or not cat.strip() or not name.strip():
+                    sys.exit(f"[ERROR] --model-enable 格式应为 '类别=模型名'，当前: {item!r}")
                 set_model(cd, cat.strip(), name.strip(), True)
         if args.model_disable:
             for item in args.model_disable:
-                cat, _, name = item.partition('=')
+                cat, sep, name = item.partition('=')
+                if not sep or not cat.strip() or not name.strip():
+                    sys.exit(f"[ERROR] --model-disable 格式应为 '类别=模型名'，当前: {item!r}")
                 set_model(cd, cat.strip(), name.strip(), False)
 
     dfg_updates = {}

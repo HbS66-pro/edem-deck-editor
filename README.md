@@ -1,47 +1,36 @@
 # edem-deck-editor
 
-**Edit Altair EDEM simulation decks from the command line — no GUI clicking, no pre-processing API needed.**
+[中文](README.zh-CN.md)
 
-[中文说明 →](README.zh-CN.md)
+Edit Altair EDEM 2020–2022.2 simulation decks from the command line, without opening the GUI or using a pre-processing API.
+Inspect decks, tweak single cases, export starter CSV matrices, and generate batches of 0-second cases with solver queue scripts.
+Single-deck edits create a backup first; batch mode clones from a template into a new directory and leaves the original untouched.
 
-An agent skill + two Python CLIs that read and write EDEM deck files directly with `h5py`.
-It started in a ball-mill DEM parameter study and was generalized for **any** EDEM 2020–2022.2 simulation workflow: contact calibration sweeps (angle of repose, hopper/silo discharge), single- or multi-species particle studies, rotating drums, mixers, vibrating screens, and batch matrix generation — without touching the GUI.
+## What It Solves
 
-## What it does
+- **Manual parameter sweeps burn hours.** A 30-case angle-of-repose calibration, speed sweep, or particle-size matrix means opening, editing, and saving in the EDEM GUI 30 times. This tool turns one CSV or Excel sheet into all 30 decks and a queue script in one command.
+- **Copy-paste edits silently waste compute.** Forget one friction coefficient, miss `enabled=0` on an inactive factory, or leave single-sphere mass stale, and an overnight run is lost. This tool validates numbers, names, and paths up front and updates coupled properties together.
+- **Headless clusters have no GUI.** Linux HPC nodes cannot open the EDEM creator, and bundled `edempy` (2022.2 and earlier) is read-only post-processing. With only `h5py` and `numpy`, you can edit decks directly on the server and emit `run_batch_edem.sh`.
+- **LLM tool loops drift across large batches.** Dozens of MCP tool calls risk inconsistent parameters. A thin `SKILL.md`, a declarative matrix, and a local CLI finish in under a second.
 
-| Capability | Where the value lives | Guard rails |
-|---|---|---|
-| Kinematics (rotation & generic) | `GeometryGroups/*/Kinematics/*` | `--rpm` / `--speed` + `--geometry` selector + `--clockwise`; `--kinematic-attr` edits any motion attribute preserving HDF5 dtype |
-| Particle size / scaling | `ParticleTypes/*/spheres` | Single-sphere recomputes `raw volume/mass/inertia` & sets `auto properties=1`; multi-sphere proportionally scales child radii & `pos` and advises `--particle-properties` |
-| Factories (count & mass) | `Factories/*` (`num to create` / `mass to create`) | `0` sets `enabled=0` safely; `--fill-duration` derives creation rate; `--list` flags duplicate particle bindings |
-| Materials & contacts | `Materials`, `Interactions` compound tables | Updating density auto-syncs single-sphere mass/inertia; supports full `e,sf,rf` or single-field `--interaction-e/-sf/-rf` for calibration sweeps |
-| Periodic boundaries & gravity | `Domain@domain {x,y,z}Periodic`, `@gravity` | Untouched unless explicitly passed via CLI or matrix column |
-| Physics model on/off | `PhysicsModels/*/order` | Syncs `enable rolling friction` attribute |
-| Solver settings | `.dfg` `PROCESSOR:GENERAL:*` / `PROCESSOR:WRITE:*` | Timestep, grid cell size, Track Collisions, save interval, total time, threads; preserves template defaults when omitted |
-| Template export | Any `.dem` → starter `.csv` | `--export-template-csv` inspects your deck and emits exact declarative column headers |
-| Generic batch derivation | `.csv` or `.xlsx` → N clean 0-second decks | Works for any species/factory/contact count; emits `run_batch_edem.ps1` (Windows) and/or `run_batch_edem.sh` (Linux/macOS) |
+## Install and Quick Start
 
-## Why this instead of `edempy` or an MCP server?
+### Prerequisites
 
-- **Why not `edempy`?**
-  - **EDEM ≤ 2022.2**: the bundled `edempy` (0.2.0 on 2022.1) is post-processing read-only — there is no pre-processing write API, and it crashes on import under `numpy >= 2.0` (`numpy.string_` removed).
-  - **EDEM ≥ 2022.3**: Altair added an official Deck Editing API (`Deck(..., mode='w')`). If you are on a newer version, prefer that supported contract.
-  - **In between**: this tool directly writes what EDEM writes — `_data/0.h5` (`CreatorData/0`) and the sibling `.dfg` (`KEYPATHVALUE` text).
-- **Why Skill + deterministic CLI instead of an MCP server?**
-  - An MCP server injects tool schemas into every turn even when you aren't running EDEM, and looping 20–100 cases through LLM tool calls burns hundreds of thousands of tokens while risking parameter drift.
-  - A thin `SKILL.md` + declarative CSV/XLSX matrix + local Python CLI executes an entire parameter sweep in <1 second with zero drift and >95% lower token overhead.
+- Python 3.8+
+- Required packages: `h5py`, `numpy`
+- Optional package: `openpyxl` (only needed to read `.xlsx` / `.xlsm` matrices; `.csv` / `.tsv` need no extra package)
+- Solver requirement: this tool never launches the GUI; running the solver still requires a licensed Altair EDEM (2020–2022.2) installation
 
-## Install
-
-Requires Python 3.8+.
+### Install
 
 ```bash
 pip install h5py numpy
-# Optional: only required if reading .xlsx matrices (.csv needs no extra package)
+# Optional: only needed for .xlsx matrices
 pip install openpyxl
 ```
 
-Set `EDEM_BIN` once if you want generated batch scripts to pick up your solver binary automatically:
+Set `EDEM_BIN` once if you want generated queue scripts to point to your solver binary automatically:
 
 ```powershell
 # Windows PowerShell
@@ -49,22 +38,47 @@ $env:EDEM_BIN = Join-Path $env:ProgramFiles "Altair\2022.1\EDEM\bin\edem.exe"
 ```
 
 ```bash
-# Linux / HPC cluster
+# Linux / HPC
 export EDEM_BIN="/opt/altair/2022.1/edem/bin/edem"
 ```
 
-## Usage
+### Minimal Runnable Workflow
 
-### 1. Inspect any deck (read-only)
+1. Inspect a template deck (read-only) to check file version, names, and binding warnings:
 
 ```bash
 python scripts/edem_set_param.py ./cases/template.dem --list
 ```
 
-### 2. Edit a single deck
+2. Export a starter CSV matrix matching your deck's exact factory, particle, and contact names:
 
 ```bash
-# Rotating drum / mill example
+python scripts/edem_set_param.py ./cases/template.dem --export-template-csv ./cases/matrix.csv
+```
+
+Expected output: `[OK]` confirmation with the exported file path and column count.
+
+3. Dry-run the matrix first, then generate 0-second decks and queue scripts:
+
+```bash
+python scripts/edem_batch.py \
+    --template ./cases/template.dem \
+    --matrix ./cases/matrix.csv \
+    --out-dir ./cases/batch \
+    --dry-run
+
+python scripts/edem_batch.py \
+    --template ./cases/template.dem \
+    --matrix ./cases/matrix.csv \
+    --out-dir ./cases/batch \
+    --shell both
+```
+
+Expected output: `--dry-run` prints a `[DRY]` summary per row without writing files. The real run creates `./cases/batch/<case_id>/` with 0-second decks plus `run_batch_edem.ps1` and `run_batch_edem.sh`.
+
+### Edit a Single Deck
+
+```bash
 python scripts/edem_set_param.py ./cases/case.dem \
     --geometry Drum --rpm 40 --clockwise \
     --diameter-mm 18 --radius-material Ore \
@@ -73,87 +87,81 @@ python scripts/edem_set_param.py ./cases/case.dem \
     --timestep 5e-6
 ```
 
-### 3. Export a matrix template directly from your deck & batch-derive cases
+Single-deck edits modify files in place after backing up `.dem`, `0.h5`, and `.dfg` to `<deck dir>/_edem_backup/<deck>_<timestamp>/`. Pass `--no-backup` to skip backup.
 
-```bash
-# Inspect your deck and generate a starter CSV with exact factory/particle/contact column names
-python scripts/edem_set_param.py ./cases/template.dem --export-template-csv ./cases/matrix.csv
+### Matrix Columns and Examples
 
-# Dry-run the matrix (works with .csv or .xlsx)
-python scripts/edem_batch.py \
-    --template ./cases/template.dem \
-    --matrix ./cases/matrix.csv \
-    --out-dir ./cases/batch \
-    --dry-run
+Only `case_id` is required; include the other columns you want to sweep:
 
-# Generate clean 0-second decks + Windows/Linux solver queues
-python scripts/edem_batch.py \
-    --template ./cases/template.dem \
-    --matrix ./cases/matrix.csv \
-    --out-dir ./cases/batch \
-    --shell both
-```
+- IDs: `case_id` (required), `case_type` or `notes` (optional)
+- Kinematics: `rpm` / `rpm:<geometry>`, `speed_rad` / `speed_rad:<geometry>`, `kin:<geometry>:<attr>`
+- Particle size: `d_mm:<target>`, `r_m:<target>`, `scale:<target>` (blank or `<= 0` safely skipped)
+- Factories: `count:<factory>`, `mass_kg:<factory>`, `rate:<factory>`, `fill_duration_s`
+- Materials and contacts: `density:<material>`, `shear:<material>`, `poisson:<material>`, `interaction:<A~B>`, `e:<A~B>`, `sf:<A~B>`, `rf:<A~B>`
+- Domain and solver: `periodic_x`, `periodic_y`, `periodic_z`, `gravity`, `timestep_s`, `timestep_us`, `cell_size_m`, `sim_time_s`, `save_interval_s`, `track_collisions`, `threads`
 
-### Declarative matrix column syntax
+Ready-to-use examples:
 
-Every column (except `case_id`) is optional — include only the parameters you want to sweep:
+- [`examples/contact_calibration.csv`](examples/contact_calibration.csv): friction and restitution calibration sweep
+- [`examples/single_species_sweep.csv`](examples/single_species_sweep.csv): single-species speed, size, and feed-mass sweep
+- [`examples/cases.example.csv`](examples/cases.example.csv): dual-media mill matrix including single-species `count=0` validation rows
 
-- `case_id` (required), `case_type` (optional note)
-- `rpm` / `rpm:<geometry>`, `speed_rad` / `speed_rad:<geometry>`, `kin:<geometry>:<attr>`
-- `d_mm:<particle_or_material>`, `r_m:<target>`, `scale:<target>` (blank or `<= 0` safely skipped)
-- `count:<factory>`, `mass_kg:<factory>`, `rate:<factory>`, `fill_duration_s`
-- `density:<material>`, `shear:<material>`, `poisson:<material>`
-- `interaction:<A~B>` (`e,sf,rf`) or single-field `e:<A~B>`, `sf:<A~B>`, `rf:<A~B>`
-- `periodic_x`, `periodic_y`, `periodic_z`, `gravity`
-- `timestep_s`, `timestep_us`, `cell_size_m`, `sim_time_s`, `save_interval_s`, `track_collisions`, `threads`
+The legacy `scripts/edem_batch_from_xlsx.py` entry point and legacy two-species headers remain supported.
 
-See ready-to-use examples in `examples/`:
-- [`examples/contact_calibration.csv`](examples/contact_calibration.csv) — friction/restitution calibration sweep
-- [`examples/single_species_sweep.csv`](examples/single_species_sweep.csv) — single-species speed/size/mass feed sweep
-- [`examples/cases.example.csv`](examples/cases.example.csv) — dual-media mill matrix (including single-species `count=0` validation rows)
+## Feature Overview
 
-Legacy two-species Excel headers (via `edem_batch_from_xlsx.py` or `edem_batch.py --xlsx ...`) remain 100% supported.
+| Area | Typical Flags / Columns | Guardrails |
+|---|---|---|
+| Inspect & template export | `--list`, `--list-models`, `--export-template-csv` | Read-only check of `file_version`, kinematics, duplicate bindings, and `.dfg`; emits exact CSV headers |
+| Kinematics | `--rpm`, `--speed`, `--geometry`, `--clockwise`, `--kinematic-attr` | Requires `--geometry` when multiple rotating bodies exist; preserves original HDF5 dtype |
+| Particle scaling | `--radius`, `--diameter-mm`, `--scale`, `--radius-material` | Recomputes single-sphere volume, mass, and inertia; scales multi-sphere child radii and local `pos` |
+| Factories | `--ball-count`, `--factory-mass`, `--factory-rate`, `--fill-duration` | `0` sets `enabled=0` safely; negative values fail with an error |
+| Materials & contacts | `--material-*`, `--interaction`, `--interaction-e/-sf/-rf` | Density edits sync single-sphere mass and inertia; matches `A~B` and `B~A` |
+| Domain & physics models | `--periodic`, `--gravity`, `--model-enable`, `--model-disable` | Untouched unless explicitly passed via CLI or present in the matrix |
+| Solver & batch queues | `--timestep`, `--cell-size`, `--sim-time`, `--shell`, `--gpu` | Resets `num timesteps` to `1`; defaults to `--grid-factor 2.5` and omits `-g` when `cell_size_m` is set |
 
-## Output
+## Common Errors
 
-- Single-deck edits modify in place after automatic backup to `<deck dir>/_edem_backup/<deck>_<timestamp>/` (`.dem`, `0.h5`, `.dfg`). Disable with `--no-backup`.
-- Batch mode creates `--out-dir/<case>/<case>.dem` + `<case>_data/0.h5` + sibling `.dfg`/sidecars (with `num timesteps` reset to `1`), plus `run_batch_edem.ps1` and/or `run_batch_edem.sh`.
+- **Missing `_data/0.h5`**: Only `.dem` was copied, or its prefix no longer matches `_data`. Keep `<name>.dem` and `<name>_data/0.h5` in the same folder with matching names.
+- **Cannot read HDF5 / missing `CreatorData/0`**: File is corrupt or truncated, or EDEM holds a lock. Close EDEM and retry, or restore from `_edem_backup/`.
+- **`.xlsx` requires `openpyxl`**: Only `h5py` and `numpy` are installed. Run `pip install openpyxl`, or save the sheet as UTF-8 `.csv`.
+- **Sheet name not found in `.xlsx`**: Typo in `--sheet`. Pick one of the available sheet names printed in the error, or omit `--sheet`.
+- **Multiple `Linear Rotation` geometries**: Deck has more than one rotating body without a target. Run `--list`, then pass `--geometry <name>` or use `rpm:<name>`.
+- **Missing `case_id` or parameter columns**: Header is not on row 1, or column names contain typos. Pass `--header-row` and `--data-start-row`, and check the `[WARN]` list.
 
-## Upstream dependencies
+## Behavior and Limits
 
-| Dependency | Why |
-|---|---|
-| `h5py` | HDF5 read/write on `0.h5` / `.dem` |
-| `numpy` | Compound-dataset round-trips |
-| `openpyxl` | Optional, `.xlsx` matrices only |
-| Altair EDEM (2020–2022.2) | Running the solver. This tool never launches the GUI. |
+### How It Works
 
-## Repo layout
+- **Why not `edempy`?** On EDEM 2022.2 and earlier (`0.2.0` on 2022.1), `edempy` is read-only for post-processing. It also fails to import under `numpy >= 2.0` because `numpy.string_` was removed. On EDEM 2022.3 or newer, prefer Altair's official `Deck(..., mode='w')` API.
+- **Direct native file edits.** This tool uses `h5py` and `numpy` to edit `CreatorData/0` inside `_data/0.h5`. Targets include `GeometryGroups/*/Kinematics/*`, `ParticleTypes/*/spheres`, `Factories/*`, `Materials`, `Interactions`, `Domain`, and `PhysicsModels/*/order`. It also updates sibling `.dfg` keys under `PROCESSOR:GENERAL:*` and `PROCESSOR:WRITE:*`.
+- **Single-sphere vs. multi-sphere properties.** Single-sphere edits recompute `raw volume`, `raw mass`, and `raw inertia`, and set `auto properties=1`. Multi-sphere scaling updates child radii and local `pos`. Exact clump mass and inertia need `--particle-properties` at solve time (enabled by default in generated queues).
+- **Exit codes.** Success returns `0`. Missing files, corrupt inputs, bad headers, unknown targets, and invalid numbers print `[ERROR]` to stderr with a fix hint. Those failures exit `1` without a traceback, and `argparse` syntax errors exit `2`.
 
-```
-SKILL.md                         agent-facing instructions (host-agnostic)
-scripts/edem_set_param.py        single-deck inspector, editor & CSV template exporter
-scripts/edem_batch.py            generic CSV/XLSX matrix → N decks + .ps1/.sh queues
-scripts/edem_batch_from_xlsx.py  backward-compatible wrapper calling edem_batch.py
-examples/                        starter CSV matrices (calibration, single-species, dual-media)
-tests/test_edem_deck_editor.py   self-contained synthetic HDF5 + .dfg test suite
+### Known Limits
+
+- Tested baseline is **EDEM 2022.1** (HDF5 `file version = 2622234`, `.dfg` `file-version = 30.0.3`). `--list` reports `file_version` and warns on untested versions.
+- Polyhedral vertex mesh scaling is not supported.
+- Extended contact model plugins (JKR, Bonding V2, liquid bridge) store parameters outside the base `Interactions` table and are not supported.
+- HDF5 layouts and `.dfg` keys are Altair internals, not a public contract. Run `--list` first on other versions and keep `_edem_backup/` backups.
+- This tool only edits local files you own; solving still requires a licensed Altair EDEM installation.
+
+## Layout, Tests, and License
+
+```text
+SKILL.md                         host-agnostic agent instructions
+scripts/edem_set_param.py        single-deck inspector, editor, and CSV template exporter
+scripts/edem_batch.py            CSV/XLSX matrix to N decks plus .ps1/.sh queues
+scripts/edem_batch_from_xlsx.py  backward-compatible wrapper delegating to edem_batch.py
+examples/                        starter matrices (calibration, single-species, dual-media)
+tests/test_edem_deck_editor.py   synthetic HDF5 and .dfg core regression tests
+tests/test_cli_boundaries.py     direct edem_batch_from_xlsx.py and CLI boundary tests
 ```
 
 Run tests locally (no EDEM installation required):
 
 ```bash
-python -m unittest discover -s tests -v
+python -m pytest tests -v
 ```
 
-## Boundaries
-
-Tested against **EDEM 2022.1** (HDF5 `file version = 2622234`, `.dfg` `file-version = 30.0.3`). `--list` reports `file_version` and flags untested versions.
-
-- **Multi-sphere & polyhedral inertia**: multi-sphere scaling proportionally updates child radii and local `pos`, but exact overlapping-clump mass/inertia requires passing `--particle-properties` to the EDEM solver (enabled by default in generated queue scripts). Polyhedral vertex mesh scaling is not supported.
-- **Extended contact model plugins**: parameters for JKR, Bonding V2, liquid bridge, etc. live in plugin-specific HDF5 groups outside the base `Interactions` table and are not supported.
-- **Reverse-engineered format**: `file version` and `.dfg` keys are Altair internals, not a public contract. Inspect with `--list` first on other versions and keep automatic backups.
-- This tool only edits local simulation files you already own. Solving still requires a licensed Altair EDEM installation.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Licensed under MIT. See [LICENSE](LICENSE).
