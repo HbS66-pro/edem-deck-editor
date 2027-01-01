@@ -45,6 +45,16 @@ $env:EDEM_BIN = Join-Path $env:ProgramFiles "Altair\2022.1\EDEM\bin\edem.exe"
 export EDEM_BIN="/opt/altair/2022.1/edem/bin/edem"
 ```
 
+### 无 EDEM 试跑 Demo
+
+无需安装 EDEM，直接生成合成母版、派生 3 组 CSV 工况并回读校验 HDF5 与 `.dfg`：
+
+```bash
+python examples/run_demo_without_edem.py
+```
+
+传 `--out-dir ./demo_out` 可保留生成的 deck 与队列脚本。
+
 ### 最小可用流程
 
 1. 只读查看母版参数、文件版本和潜在重绑告警：
@@ -130,6 +140,7 @@ python scripts/edem_set_param.py ./cases/case.dem \
 - [`examples/contact_calibration.csv`](examples/contact_calibration.csv)：摩擦系数和恢复系数标定扫描
 - [`examples/single_species_sweep.csv`](examples/single_species_sweep.csv)：单物种转速、粒径与给料质量扫描
 - [`examples/cases.example.csv`](examples/cases.example.csv)：双介质磨机矩阵（含单介质 `count=0` 验证行）
+- [`examples/run_demo_without_edem.py`](examples/run_demo_without_edem.py)：无 EDEM 安装的合成母版一键试跑脚本
 
 旧入口 `scripts/edem_batch_from_xlsx.py` 和旧版双介质中英文表头继续可用。
 
@@ -159,7 +170,37 @@ python scripts/edem_set_param.py ./cases/case.dem \
 - **`--replace-geometry 拒绝直接覆盖多帧 deck`**：当前 `num timesteps > 1` 或存在 `1..N.h5` 分片。联用 `--reset-zero`，或先用 `--promote-creator-frame N` 提升非零帧几何。
 - **`未识别到 case_id` / `未识别到任何有效参数列`**：表头不在第一行，或列名有拼写错误。用 `--header-row` 与 `--data-start-row` 指定行号，并核对 `[WARN]` 提示。
 
+## 实测基准
+
+纯 Python 基准套件基于合成 EDEM 2022.1 deck 运行（`Windows`、`AMD64`、20 核、Python `3.13.9`，重复 3 次）。
+本基准仅测 HDF5 deck 读写、CSV/XLSX 批量派生和 STL 网格预处理。
+它不调用商业 Altair EDEM 求解器，不启动 GUI，也不测可选 `.step`/`.stp` 网格化。
+
+| 指标 | 结果 |
+|---|---|
+| 正向检查通过 | `7/7`（跳过 `0`） |
+| 负向边界拦截通过 | `11/11`（受监控原文件 SHA-256 未变：`10/10`） |
+| 单工况改参（密度联动、接触、周期边界） | 中位数 `18.049 ms`（进程内） |
+| 20 算例 CSV 批量生成 | 中位数 `0.378 s`（`52.91 cases/s`，回读 `20/20`） |
+| 20 算例 XLSX 批量生成（旧中文表头） | 中位数 `0.9032 s`（`22.14 cases/s`，子进程，回读 `20/20`） |
+| 100 算例 CSV 批量扫描 | 中位数 `1.7395 s`（`57.49 cases/s`，回读 `100/100`） |
+| STL 焊接与法向纠正 / 几何替换 | 中位数 `1.524 ms` / `22.317 ms` |
+
+完整结果与负向边界明细见 [benchmarks/REPORT.md](benchmarks/REPORT.md)。
+
+本地复现：
+
+```bash
+python benchmarks/run_bench.py
+```
+
 ## 工作机制与边界
+
+### 上手前常见问题
+
+- **没装 EDEM 能不能跑 Demo 和测试？** 可以。`examples/run_demo_without_edem.py`、`benchmarks/run_bench.py` 与 `pytest` 均使用合成 HDF5 deck，无需 EDEM；运行生成的求解队列仍需授权版 Altair EDEM。
+- **批处理会不会改坏母版？** 不会。`edem_batch.py` 只向 `--out-dir/<case_id>/` 克隆派生，不改母版；非法输入也会非零退出且保持母版 SHA-256 不变。
+- **单工况改参能回滚吗？** 可以。默认写入前会把 `.dem`、`0.h5` 和 `.dfg` 备份到 `_edem_backup/`，除非显式传 `--no-backup`。
 
 ### 底层读写机制
 
@@ -186,10 +227,12 @@ scripts/edem_set_param.py        单 deck 体检、改参、无头几何替换�
 scripts/edem_geometry.py         STL/STEP 读取、拓扑法线校验、HDF5 替换与帧守卫
 scripts/edem_batch.py            CSV/XLSX 矩阵批量派生 deck 与求解队列
 scripts/edem_batch_from_xlsx.py  旧版兼容入口（委托给 edem_batch.py）
-examples/                        示例矩阵（接触标定、单物种、双介质）
+examples/                        示例矩阵与无 EDEM 试跑 Demo
+benchmarks/                      可复现纯 Python 基准套件与实测报告
 tests/test_edem_deck_editor.py   合成 HDF5 与 .dfg 核心回归测试
 tests/test_cli_boundaries.py     edem_batch_from_xlsx.py 直测与 CLI 边界测试
 tests/test_geometry_replace.py   STL/STEP 读取、法线自纠、ID/TS0 同步、--geometry ALL 与帧守卫测试
+tests/test_bench_cli.py          基准脚本 CLI 与无 EDEM Demo 冒烟测试
 ```
 
 运行测试无需安装 EDEM：

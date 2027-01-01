@@ -1,0 +1,255 @@
+{
+  "schema_version": "1.0",
+  "tool": "edem-deck-editor",
+  "scope": "pure-Python HDF5 deck editing, CSV/XLSX batch generation, and STL preprocessing (no commercial EDEM solver)",
+  "env": {
+    "os": "Windows",
+    "arch": "AMD64",
+    "cpu_count": 20,
+    "python_version": "3.13.9"
+  },
+  "repeats": 3,
+  "outputs": {
+    "results_json": "benchmarks/results.json",
+    "report_md": "benchmarks/REPORT.md"
+  },
+  "summary": {
+    "positive_passed": 7,
+    "positive_total": 7,
+    "positive_skipped": 0,
+    "negative_passed": 11,
+    "negative_total": 11,
+    "sha256_unchanged_passed": 10,
+    "sha256_unchanged_total": 10,
+    "batch_100_cases_per_s": 57.49,
+    "batch_100_median_s": 1.7395
+  },
+  "positive": [
+    {
+      "id": "single_deck_density_contact_periodic",
+      "script": "scripts/edem_set_param.py",
+      "mode": "in_process",
+      "passed": true,
+      "timing": {
+        "runs": 3,
+        "median_ms": 18.049,
+        "p95_ms": 18.892,
+        "min_ms": 16.071,
+        "max_ms": 18.985
+      },
+      "checks": {
+        "density_sync_ok": true,
+        "interaction_sync_ok": true,
+        "periodic_boundary_ok": true,
+        "factory_and_model_ok": true,
+        "dfg_readback_ok": true,
+        "reset_zero_ok": true
+      }
+    },
+    {
+      "id": "single_deck_multi_sphere_scaling",
+      "script": "scripts/edem_set_param.py",
+      "mode": "in_process",
+      "passed": true,
+      "timing": {
+        "runs": 3,
+        "median_ms": 11.44,
+        "p95_ms": 12.39,
+        "min_ms": 8.933,
+        "max_ms": 12.495
+      },
+      "checks": {
+        "multi_sphere_scale_ok": true
+      }
+    },
+    {
+      "id": "batch_csv_20_cases",
+      "script": "scripts/edem_batch.py",
+      "mode": "in_process",
+      "passed": true,
+      "timing": {
+        "runs": 3,
+        "median_s": 0.378,
+        "p95_s": 0.4156,
+        "min_s": 0.3432,
+        "max_s": 0.4198,
+        "cases": 20,
+        "cases_per_s": 52.91
+      },
+      "readback_verified": "20/20",
+      "template_sha256_unchanged": true
+    },
+    {
+      "id": "batch_xlsx_20_cases_legacy_zh",
+      "script": "scripts/edem_batch_from_xlsx.py",
+      "mode": "subprocess",
+      "passed": true,
+      "timing": {
+        "runs": 3,
+        "median_s": 0.9032,
+        "p95_s": 0.9181,
+        "min_s": 0.8237,
+        "max_s": 0.9197,
+        "cases": 20,
+        "cases_per_s": 22.14
+      },
+      "readback_verified": "20/20",
+      "template_sha256_unchanged": true
+    },
+    {
+      "id": "batch_csv_100_cases_sweep",
+      "script": "scripts/edem_batch.py",
+      "mode": "in_process",
+      "passed": true,
+      "timing": {
+        "runs": 3,
+        "median_s": 1.7395,
+        "p95_s": 1.8255,
+        "min_s": 1.7171,
+        "max_s": 1.8351,
+        "cases": 100,
+        "cases_per_s": 57.49
+      },
+      "readback_verified": "100/100",
+      "template_sha256_unchanged": true
+    },
+    {
+      "id": "geometry_stl_weld_and_normal_flip",
+      "script": "scripts/edem_geometry.py",
+      "mode": "in_process",
+      "passed": true,
+      "timing": {
+        "runs": 3,
+        "median_ms": 1.524,
+        "p95_ms": 3.617,
+        "min_ms": 1.515,
+        "max_ms": 3.85
+      },
+      "checks": {
+        "ascii_and_binary_weld": true,
+        "degenerate_removed": true,
+        "inward_normal_auto_flip": true
+      }
+    },
+    {
+      "id": "geometry_deck_replace_and_frame_preserve",
+      "script": "scripts/edem_set_param.py",
+      "mode": "in_process",
+      "passed": true,
+      "timing": {
+        "runs": 3,
+        "median_ms": 22.317,
+        "p95_ms": 22.995,
+        "min_ms": 22.233,
+        "max_ms": 23.07
+      },
+      "checks": {
+        "non_overlapping_ids_and_domain_expand": true,
+        "factory_ts0_offset_preserved": true,
+        "creator_frame_promotion_ok": true
+      },
+      "promote_creator_frame_ms": 22.084
+    }
+  ],
+  "negative": [
+    {
+      "id": "missing_dem",
+      "script": "scripts/edem_set_param.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": null,
+      "elapsed_ms": 294.29,
+      "passed": true
+    },
+    {
+      "id": "missing_h5",
+      "script": "scripts/edem_set_param.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 311.55,
+      "passed": true
+    },
+    {
+      "id": "corrupt_hdf5",
+      "script": "scripts/edem_set_param.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 311.95,
+      "passed": true
+    },
+    {
+      "id": "empty_csv",
+      "script": "scripts/edem_batch.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 299.87,
+      "passed": true
+    },
+    {
+      "id": "duplicate_case_ids",
+      "script": "scripts/edem_batch.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 290.51,
+      "passed": true
+    },
+    {
+      "id": "invalid_numeric_set_param",
+      "script": "scripts/edem_set_param.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 315.01,
+      "passed": true
+    },
+    {
+      "id": "invalid_numeric_batch_rpm",
+      "script": "scripts/edem_batch.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 272.6,
+      "passed": true
+    },
+    {
+      "id": "orientation_mismatch_stl",
+      "script": "scripts/edem_set_param.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 297.85,
+      "passed": true
+    },
+    {
+      "id": "bad_geom_name_with_reset_zero",
+      "script": "scripts/edem_set_param.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 360.61,
+      "passed": true
+    },
+    {
+      "id": "empty_xlsx",
+      "script": "scripts/edem_batch.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 508.75,
+      "passed": true
+    },
+    {
+      "id": "unknown_xlsx_sheet",
+      "script": "scripts/edem_batch_from_xlsx.py",
+      "exit_code": 1,
+      "no_traceback": true,
+      "template_sha256_unchanged": true,
+      "elapsed_ms": 593.44,
+      "passed": true
+    }
+  ]
+}

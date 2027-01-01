@@ -45,6 +45,16 @@ $env:EDEM_BIN = Join-Path $env:ProgramFiles "Altair\2022.1\EDEM\bin\edem.exe"
 export EDEM_BIN="/opt/altair/2022.1/edem/bin/edem"
 ```
 
+### Try Without EDEM Installed
+
+Run the self-contained demo to generate a synthetic template deck, derive 3 cases from a CSV matrix, and verify HDF5 and `.dfg` readback:
+
+```bash
+python examples/run_demo_without_edem.py
+```
+
+Pass `--out-dir ./demo_out` to inspect the generated decks and queue scripts on disk.
+
 ### Minimal Runnable Workflow
 
 1. Inspect a template deck (read-only) to check file version, names, and binding warnings:
@@ -130,6 +140,7 @@ Ready-to-use examples:
 - [`examples/contact_calibration.csv`](examples/contact_calibration.csv): friction and restitution calibration sweep
 - [`examples/single_species_sweep.csv`](examples/single_species_sweep.csv): single-species speed, size, and feed-mass sweep
 - [`examples/cases.example.csv`](examples/cases.example.csv): dual-media mill matrix including single-species `count=0` validation rows
+- [`examples/run_demo_without_edem.py`](examples/run_demo_without_edem.py): self-contained synthetic deck demo requiring no EDEM installation
 
 The legacy `scripts/edem_batch_from_xlsx.py` entry point and legacy two-species headers remain supported.
 
@@ -159,7 +170,37 @@ The legacy `scripts/edem_batch_from_xlsx.py` entry point and legacy two-species 
 - **`--replace-geometry` refused on a multi-frame deck**: The deck has `num timesteps > 1` or extra `1..N.h5` shards. Pass `--reset-zero` together with `--replace-geometry`, or promote the newer frame first.
 - **Missing `case_id` or parameter columns**: Header is not on row 1, or column names contain typos. Pass `--header-row` and `--data-start-row`, and check the `[WARN]` list.
 
+## Benchmark
+
+The pure-Python benchmark suite runs on synthetic EDEM 2022.1 decks (`Windows`, `AMD64`, 20 CPUs, Python `3.13.9`, 3 repeats).
+It measures HDF5 deck editing, CSV/XLSX batch generation, and STL preprocessing only.
+It does NOT invoke the commercial Altair EDEM solver, launch the GUI, or benchmark optional `.step`/`.stp` tessellation.
+
+| Check | Result |
+|---|---|
+| Positive suite passed | `7/7` (`0` skipped) |
+| Negative boundary guards passed | `11/11` (watched SHA-256 unchanged: `10/10`) |
+| Single-deck edit (density, contact, periodic) | `18.049 ms` median (`in_process`) |
+| 20-case CSV batch | `0.378 s` median (`52.91 cases/s`, readback `20/20`) |
+| 20-case XLSX batch (legacy Chinese headers) | `0.9032 s` median (`22.14 cases/s`, `subprocess`, readback `20/20`) |
+| 100-case CSV sweep | `1.7395 s` median (`57.49 cases/s`, readback `100/100`) |
+| STL weld and normal flip / deck replace | `1.524 ms` / `22.317 ms` median |
+
+Full tables and negative boundary checks: [benchmarks/REPORT.md](benchmarks/REPORT.md).
+
+Reproduce locally:
+
+```bash
+python benchmarks/run_bench.py
+```
+
 ## Behavior and Limits
+
+### Before You Run (FAQ)
+
+- **Can I try the demo and tests without EDEM installed?** Yes. `examples/run_demo_without_edem.py`, `benchmarks/run_bench.py`, and `pytest` use synthetic HDF5 decks. Running generated solver queue scripts still requires a licensed Altair EDEM installation.
+- **Do batch runs modify the template deck?** No. `edem_batch.py` clones into `--out-dir/<case_id>/` and leaves the template untouched. Invalid inputs also exit non-zero without changing template SHA-256 hashes.
+- **Can I undo a single-deck edit?** Yes. Single-deck edits back up `.dem`, `0.h5`, and `.dfg` to `_edem_backup/` before writing unless `--no-backup` is passed.
 
 ### How It Works
 
@@ -186,10 +227,12 @@ scripts/edem_set_param.py        single-deck inspector, editor, geometry CLI, an
 scripts/edem_geometry.py         STL/STEP loader, topology/normal validator, HDF5 mesh replacer, frame guard
 scripts/edem_batch.py            CSV/XLSX matrix to N decks plus .ps1/.sh queues
 scripts/edem_batch_from_xlsx.py  backward-compatible wrapper delegating to edem_batch.py
-examples/                        starter matrices (calibration, single-species, dual-media)
+examples/                        starter matrices and no-EDEM demo script
+benchmarks/                      reproducible pure-Python benchmark suite and report
 tests/test_edem_deck_editor.py   synthetic HDF5 and .dfg core regression tests
 tests/test_cli_boundaries.py     edem_batch_from_xlsx.py direct and CLI boundary tests
 tests/test_geometry_replace.py   STL/STEP loading, winding fix, ID/TS0 sync, --geometry ALL, and frame guard tests
+tests/test_bench_cli.py          benchmark CLI and no-EDEM demo smoke tests
 ```
 
 Run tests locally (no EDEM installation required):
