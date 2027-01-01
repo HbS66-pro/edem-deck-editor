@@ -3,13 +3,15 @@
 [中文](README.zh-CN.md)
 
 Edit Altair EDEM 2020–2022.2 simulation decks from the command line, without opening the GUI or using a pre-processing API.
-Inspect decks, replace STL/STEP meshes in existing templates, recover geometries imported at non-zero frames, tweak single cases, export starter CSV matrices, and generate batches of 0-second cases with solver queue scripts.
+Inspect decks and tweak single cases or replace STL/STEP meshes in existing templates.
+It also recovers geometries imported at non-zero frames and exports starter CSV matrices.
+In batch mode, it generates 0-second case folders along with solver queue scripts.
 Single-deck edits create a backup first; batch mode clones from a template into a new directory and leaves the original untouched.
 
 ## What It Solves
 
 - **Manual parameter sweeps burn hours.** A 30-case calibration, speed sweep, or size matrix means clicking through the EDEM GUI 30 times. This tool turns one CSV or Excel sheet into all 30 decks and a queue script in one command.
-- **Swapping CAD geometry shouldn't require re-building a deck.** Changing liner geometry or drum dimensions usually means re-importing in the GUI and re-checking transforms and domain bounds. This tool replaces existing STL/STEP meshes in place, syncs t=0 transforms, and guards against overwriting geometries imported on non-zero frames.
+- **Swapping CAD geometry shouldn't require re-building a deck.** Changing liner geometry or drum dimensions usually means re-importing in the GUI and re-checking bounds. This tool replaces existing STL/STEP meshes in place and syncs t=0 transforms. It also refuses to overwrite geometries imported on non-zero frames.
 - **Copy-paste edits leave stale or mismatched parameters.** Forget one friction coefficient, miss `enabled=0`, or leave sphere mass stale, and a whole run is wasted. This tool validates inputs up front and updates coupled properties together.
 - **Headless clusters have no GUI.** Linux HPC nodes cannot open the EDEM creator, and bundled `edempy` (2022.2 and earlier) is read-only post-processing. With only `h5py` and `numpy`, you can edit decks directly on the server and emit `run_batch_edem.sh`.
 - **LLM tool loops drift across large batches.** Dozens of MCP tool calls risk inconsistent parameters. A thin `SKILL.md`, a declarative matrix, and a local CLI finish in under a second.
@@ -196,13 +198,10 @@ python benchmarks/run_bench.py
 
 ## Behavior and Limits
 
-### Before You Run (FAQ)
-
-- **Can I try the demo and tests without EDEM installed?** Yes. `examples/run_demo_without_edem.py`, `benchmarks/run_bench.py`, and `pytest` use synthetic HDF5 decks. Running generated solver queue scripts still requires a licensed Altair EDEM installation.
-- **Do batch runs modify the template deck?** No. `edem_batch.py` clones into `--out-dir/<case_id>/` and leaves the template untouched. Invalid inputs also exit non-zero without changing template SHA-256 hashes.
-- **Can I undo a single-deck edit?** Yes. Single-deck edits back up `.dem`, `0.h5`, and `.dfg` to `_edem_backup/` before writing unless `--no-backup` is passed.
-
 ### How It Works
+
+- **No EDEM needed for demo or tests.** `examples/run_demo_without_edem.py`, `benchmarks/run_bench.py`, and `pytest` run on synthetic HDF5 decks. Running generated solver queues still requires licensed Altair EDEM.
+- **Template deck stays intact in batch mode.** `edem_batch.py` clones into `--out-dir/<case_id>/` and leaves the template untouched. Invalid inputs exit non-zero without changing template SHA-256 hashes.
 
 - **Why not `edempy`?** On EDEM 2022.2 and earlier (`0.2.0` on 2022.1), `edempy` is read-only for post-processing. It also fails to import under `numpy >= 2.0` because `numpy.string_` was removed. On EDEM 2022.3 or newer, prefer Altair's official `Deck(..., mode='w')` API.
 - **Direct native file edits.** This tool uses `h5py` and `numpy` to edit `CreatorData/0` inside `_data/0.h5`. Targets include `GeometryGroups/*/Kinematics/*`, `ParticleTypes/*/spheres`, `Factories/*`, `Materials`, `Interactions`, `Domain`, and `PhysicsModels/*/order`. It also updates sibling `.dfg` keys under `PROCESSOR:GENERAL:*` and `PROCESSOR:WRITE:*`.

@@ -140,7 +140,7 @@ python scripts/edem_set_param.py ./cases/case.dem \
 - [`examples/contact_calibration.csv`](examples/contact_calibration.csv)：摩擦系数和恢复系数标定扫描
 - [`examples/single_species_sweep.csv`](examples/single_species_sweep.csv)：单物种转速、粒径与给料质量扫描
 - [`examples/cases.example.csv`](examples/cases.example.csv)：双介质磨机矩阵（含单介质 `count=0` 验证行）
-- [`examples/run_demo_without_edem.py`](examples/run_demo_without_edem.py)：无 EDEM 安装的合成母版一键试跑脚本
+- [`examples/run_demo_without_edem.py`](examples/run_demo_without_edem.py)：不装 EDEM 也能跑的合成母版示例
 
 旧入口 `scripts/edem_batch_from_xlsx.py` 和旧版双介质中英文表头继续可用。
 
@@ -196,13 +196,10 @@ python benchmarks/run_bench.py
 
 ## 工作机制与边界
 
-### 上手前常见问题
-
-- **没装 EDEM 能不能跑 Demo 和测试？** 可以。`examples/run_demo_without_edem.py`、`benchmarks/run_bench.py` 与 `pytest` 均使用合成 HDF5 deck，无需 EDEM；运行生成的求解队列仍需授权版 Altair EDEM。
-- **批处理会不会改坏母版？** 不会。`edem_batch.py` 只向 `--out-dir/<case_id>/` 克隆派生，不改母版；非法输入也会非零退出且保持母版 SHA-256 不变。
-- **单工况改参能回滚吗？** 可以。默认写入前会把 `.dem`、`0.h5` 和 `.dfg` 备份到 `_edem_backup/`，除非显式传 `--no-backup`。
-
 ### 底层读写机制
+
+- **不装 EDEM 也能跑示例和测试。** `examples/run_demo_without_edem.py`、`benchmarks/run_bench.py` 与 `pytest` 均使用合成 HDF5 deck。运行生成的求解队列仍需授权版 Altair EDEM。
+- **批处理不改动母版。** `edem_batch.py` 只向 `--out-dir/<case_id>/` 克隆派生。非法输入也会非零退出且保持母版 SHA-256 不变。
 
 - **为什么不直接用 `edempy`？** EDEM 2022.2 及更早版本自带的 `edempy`（2022.1 上是 `0.2.0`）只有后处理只读接口，且在 `numpy >= 2.0` 下会因 `numpy.string_` 移除而无法导入。若你使用 EDEM 2022.3 及更新版本，建议优先用官方 `Deck(..., mode='w')` API。
 - **直接写原生文件。** 本工具用 `h5py` 与 `numpy` 直接修改 `_data/0.h5` 中的 `CreatorData/0`。覆盖 `GeometryGroups/*/Kinematics/*`、`ParticleTypes/*/spheres`、`Factories/*`、`Materials`、`Interactions`、`Domain` 和 `PhysicsModels/*/order`。同时更新同名 `.dfg` 的 `PROCESSOR:GENERAL:*` 与 `PROCESSOR:WRITE:*`。
