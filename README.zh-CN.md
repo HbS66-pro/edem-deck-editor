@@ -3,7 +3,7 @@
 [English](README.md)
 
 在命令行里批量修改 Altair EDEM 2020–2022.2 仿真 deck，不用打开 GUI，也不依赖前处理 API。
-支持单工况精修、只读体检、模板导出，以及从 CSV 或 Excel 矩阵直接派生整批 0 秒工况和求解队列。
+支持单工况精修、只读体检、无头 STL/STEP 几何替换、非零帧 `CreatorData` 安全提升、模板导出，以及从 CSV 或 Excel 矩阵直接派生整批 0 秒工况和求解队列。
 单文件修改默认先备份；批量模式只从母版克隆到新目录，不改原始文件。
 
 ## 解决什么问题
@@ -18,9 +18,11 @@
 ### 环境要求
 
 - Python 3.8+
-- 必需依赖：`h5py`、`numpy`
-- 可选依赖：`openpyxl`（仅读取 `.xlsx` / `.xlsm` 矩阵时需要，读 `.csv` / `.tsv` 不需要）
-- 求解依赖：本工具从不启动 GUI；真正运行求解仍需本地已授权的 Altair EDEM（2020–2022.2）
+- **必需依赖：** `h5py`、`numpy`
+- **可选依赖：**
+  - `openpyxl`（仅读取 `.xlsx` / `.xlsm` 矩阵时需要，读 `.csv` / `.tsv` 不需要）
+  - `build123d` / `OCP`（仅 `--replace-geometry` 读取 `.step` / `.stp` 时需要；读 `.stl` 仅需 `numpy`）
+- **求解依赖：** 本工具从不启动 GUI；真正运行求解仍需本地已授权的 Altair EDEM（2020–2022.2）
 
 ### 安装依赖
 
@@ -28,6 +30,8 @@
 pip install h5py numpy
 # 可选：读取 .xlsx 矩阵时再装
 pip install openpyxl
+# 可选：读取 .step/.stp 几何替换时再装
+pip install build123d
 ```
 
 如希望生成的队列脚本自动指向求解器，设置一次 `EDEM_BIN`：
@@ -87,14 +91,34 @@ python scripts/edem_set_param.py ./cases/case.dem \
     --timestep 5e-6
 ```
 
-单文件模式默认原地修改，改前会把 `.dem`、`0.h5` 和 `.dfg` 备份到 `<deck 目录>/_edem_backup/<deck>_<时间戳>/`。传 `--no-backup` 可跳过备份。
+单文件模式默认原地修改，改前会把 `.dem`、`0.h5` 和 `.dfg`（使用 `--promote-creator-frame` 时连同源分片）备份到 `<deck 目录>/_edem_backup/<deck>_<时间戳>/`。传 `--no-backup` 可跳过备份。
+
+### 无头替换几何（`.stl` / `.step`）
+
+无需打开 EDEM GUI，直接替换已校准母版中的几何三角网：
+
+```bash
+python scripts/edem_set_param.py ./cases/case.dem \
+    --replace-geometry "Drum=./cad/drum_merged.step" \
+    --geom-units mm --mesh-tol 0.5 --mesh-angle 0.2618 \
+    --periodic z=0 --reset-zero
+```
+
+多体 STEP 可用 `file.step#SolidName` 指定单个命名实体；不加 `#SolidName` 时逐体独立焊接与校验法线后再拼接，避免贴合面触发假非流形冲突。多旋转体同步改速可传 `--geometry ALL`（或在矩阵表头写 `rpm:ALL`）。
+
+若曾在 EDEM GUI 的非零帧 `N > 0` 导入新几何，直接 `--reset-zero` 会自动拦截并提示改用提升命令：
+
+```bash
+python scripts/edem_set_param.py ./cases/case.dem \
+    --promote-creator-frame 600 --rpm 40 --clockwise --periodic z=0
+```
 
 ### 矩阵列名与示例
 
 除 `case_id` 外，其余列按需填写：
 
 - 标识：`case_id`（必填）、`case_type` 或 `notes`（可选）
-- 运动学：`rpm` / `rpm:<几何>`、`speed_rad` / `speed_rad:<几何>`、`kin:<几何>:<属性>`
+- 运动学：`rpm` / `rpm:<几何>`（支持 `rpm:ALL`）、`speed_rad` / `speed_rad:<几何>`（支持 `speed_rad:ALL`）、`kin:<几何>:<属性>`
 - 颗粒尺寸：`d_mm:<目标>`、`r_m:<目标>`、`scale:<目标>`（空白或 `<= 0` 自动跳过）
 - 工厂：`count:<工厂>`、`mass_kg:<工厂>`、`rate:<工厂>`、`fill_duration_s`
 - 材料与接触：`density:<材料>`、`shear:<材料>`、`poisson:<材料>`、`interaction:<A~B>`、`e:<A~B>`、`sf:<A~B>`、`rf:<A~B>`
@@ -113,7 +137,9 @@ python scripts/edem_set_param.py ./cases/case.dem \
 | 能力 | 典型入口 / 列名 | 安全与联动规则 |
 |---|---|---|
 | 体检与模板导出 | `--list`、`--list-models`、`--export-template-csv` | 只读检查 `file_version`、运动学、重绑风险与 `.dfg`；导出准确列名模板 |
-| 旋转与通用运动学 | `--rpm`、`--speed`、`--geometry`、`--clockwise`、`--kinematic-attr` | 多转动件必须指定 `--geometry`；修改任意属性时保留原 HDF5 dtype |
+| 无头几何替换 | `--replace-geometry`、`--geom-units`、`--mesh-tol`、`--mesh-angle`、`--no-auto-domain` | 自动焊接顶点、检查流形与法线、内翻自动翻转、全局 ID 无冲突分配、仅重置目标几何的 `TimestepData/0` 变换（保留工厂偏移）、`Domain` 只扩不缩并报警工厂越界 |
+| 非零帧守卫与提升 | `--reset-zero`、`--promote-creator-frame N`、`--force-discard-creator-frames` | 按几何/域指纹全扫 `1..N.h5`（忽略 `reset velocities` 等求解态变化）；命中新几何时阻止误删，可安全提升 `CreatorData/N` 回 `0.h5` |
+| 旋转与通用运动学 | `--rpm`、`--speed`、`--geometry`、`--clockwise`、`--kinematic-attr` | 多转动件必须指定 `--geometry`（或 `--geometry ALL` 同步改全部）；修改任意属性时保留原 HDF5 dtype |
 | 颗粒缩放与质量惯量 | `--radius`、`--diameter-mm`、`--scale`、`--radius-material` | 单球按密度重算体积、质量与惯量；多球等比缩放子球半径与 `pos` |
 | 工厂控制 | `--ball-count`、`--factory-mass`、`--factory-rate`、`--fill-duration` | 填 `0` 自动置 `enabled=0` 安全停用；负数直接报错 |
 | 材料与接触参数 | `--material-*`、`--interaction`、`--interaction-e/-sf/-rf` | 改密度自动同步单球质量与惯量；支持 `A~B` 双向匹配与单项覆盖 |
@@ -150,12 +176,14 @@ python scripts/edem_set_param.py ./cases/case.dem \
 
 ```text
 SKILL.md                         给 agent 使用的通用技能说明（无宿主绑定）
-scripts/edem_set_param.py        单 deck 体检、改参与 CSV 模板导出
+scripts/edem_set_param.py        单 deck 体检、改参、无头几何替换与 CSV 模板导出
+scripts/edem_geometry.py         STL/STEP 读取、拓扑法线校验、HDF5 替换与帧守卫
 scripts/edem_batch.py            CSV/XLSX 矩阵批量派生 deck 与求解队列
 scripts/edem_batch_from_xlsx.py  旧版兼容入口（委托给 edem_batch.py）
 examples/                        示例矩阵（接触标定、单物种、双介质）
 tests/test_edem_deck_editor.py   合成 HDF5 与 .dfg 核心回归测试
 tests/test_cli_boundaries.py     edem_batch_from_xlsx.py 直测与 CLI 边界测试
+tests/test_geometry_replace.py   STL/STEP 读取、法线自纠、ID/TS0 同步、--geometry ALL 与帧守卫测试
 ```
 
 运行测试无需安装 EDEM：

@@ -3,7 +3,7 @@
 [中文](README.zh-CN.md)
 
 Edit Altair EDEM 2020–2022.2 simulation decks from the command line, without opening the GUI or using a pre-processing API.
-Inspect decks, tweak single cases, export starter CSV matrices, and generate batches of 0-second cases with solver queue scripts.
+Inspect decks, replace STL/STEP geometry meshes headlessly, promote non-zero `CreatorData` frames safely, tweak single cases, export starter CSV matrices, and generate batches of 0-second cases with solver queue scripts.
 Single-deck edits create a backup first; batch mode clones from a template into a new directory and leaves the original untouched.
 
 ## What It Solves
@@ -18,9 +18,11 @@ Single-deck edits create a backup first; batch mode clones from a template into 
 ### Prerequisites
 
 - Python 3.8+
-- Required packages: `h5py`, `numpy`
-- Optional package: `openpyxl` (only needed to read `.xlsx` / `.xlsm` matrices; `.csv` / `.tsv` need no extra package)
-- Solver requirement: this tool never launches the GUI; running the solver still requires a licensed Altair EDEM (2020–2022.2) installation
+- **Required packages:** `h5py`, `numpy`
+- **Optional packages:**
+  - `openpyxl` (only needed to read `.xlsx` / `.xlsm` matrices; `.csv` / `.tsv` need no extra package)
+  - `build123d` / `OCP` (only needed to read `.step` / `.stp` files in `--replace-geometry`; `.stl` needs only `numpy`)
+- **Solver requirement:** this tool never launches the GUI; running the solver still requires a licensed Altair EDEM (2020–2022.2) installation
 
 ### Install
 
@@ -28,6 +30,8 @@ Single-deck edits create a backup first; batch mode clones from a template into 
 pip install h5py numpy
 # Optional: only needed for .xlsx matrices
 pip install openpyxl
+# Optional: only needed for .step/.stp geometry replacement
+pip install build123d
 ```
 
 Set `EDEM_BIN` once if you want generated queue scripts to point to your solver binary automatically:
@@ -87,14 +91,34 @@ python scripts/edem_set_param.py ./cases/case.dem \
     --timestep 5e-6
 ```
 
-Single-deck edits modify files in place after backing up `.dem`, `0.h5`, and `.dfg` to `<deck dir>/_edem_backup/<deck>_<timestamp>/`. Pass `--no-backup` to skip backup.
+Single-deck edits modify files in place after backing up `.dem`, `0.h5`, and `.dfg` (plus the source shard when using `--promote-creator-frame`) to `<deck dir>/_edem_backup/<deck>_<timestamp>/`. Pass `--no-backup` to skip backup.
+
+### Replace Geometry Headlessly (`.stl` / `.step`)
+
+Replace an existing geometry mesh inside a calibrated template deck without opening the EDEM GUI:
+
+```bash
+python scripts/edem_set_param.py ./cases/case.dem \
+    --replace-geometry "Drum=./cad/drum_merged.step" \
+    --geom-units mm --mesh-tol 0.5 --mesh-angle 0.2618 \
+    --periodic z=0 --reset-zero
+```
+
+For multi-body STEP assemblies, pass `file.step#SolidName` to pick one named solid, or omit `#SolidName` to validate each solid independently and combine them without cross-body non-manifold conflicts. Use `--geometry ALL` (or `rpm:ALL` in batch matrices) to update all `Linear Rotation` bodies together.
+
+If a geometry was imported in the GUI while at a non-zero frame `N > 0`, `--reset-zero` blocks deletion by default and prompts you to promote it safely:
+
+```bash
+python scripts/edem_set_param.py ./cases/case.dem \
+    --promote-creator-frame 600 --rpm 40 --clockwise --periodic z=0
+```
 
 ### Matrix Columns and Examples
 
 Only `case_id` is required; include the other columns you want to sweep:
 
 - IDs: `case_id` (required), `case_type` or `notes` (optional)
-- Kinematics: `rpm` / `rpm:<geometry>`, `speed_rad` / `speed_rad:<geometry>`, `kin:<geometry>:<attr>`
+- Kinematics: `rpm` / `rpm:<geometry>` (supports `rpm:ALL`), `speed_rad` / `speed_rad:<geometry>` (supports `speed_rad:ALL`), `kin:<geometry>:<attr>`
 - Particle size: `d_mm:<target>`, `r_m:<target>`, `scale:<target>` (blank or `<= 0` safely skipped)
 - Factories: `count:<factory>`, `mass_kg:<factory>`, `rate:<factory>`, `fill_duration_s`
 - Materials and contacts: `density:<material>`, `shear:<material>`, `poisson:<material>`, `interaction:<A~B>`, `e:<A~B>`, `sf:<A~B>`, `rf:<A~B>`
@@ -113,7 +137,9 @@ The legacy `scripts/edem_batch_from_xlsx.py` entry point and legacy two-species 
 | Area | Typical Flags / Columns | Guardrails |
 |---|---|---|
 | Inspect & template export | `--list`, `--list-models`, `--export-template-csv` | Read-only check of `file_version`, kinematics, duplicate bindings, and `.dfg`; emits exact CSV headers |
-| Kinematics | `--rpm`, `--speed`, `--geometry`, `--clockwise`, `--kinematic-attr` | Requires `--geometry` when multiple rotating bodies exist; preserves original HDF5 dtype |
+| Geometry replacement | `--replace-geometry`, `--geom-units`, `--mesh-tol`, `--mesh-angle`, `--no-auto-domain` | Welds vertices, checks manifold/orientation, auto-flips inward normals, allocates conflict-free IDs, resets only the target geometry's `TimestepData/0` transform (preserving factory offsets), expands `Domain` outward, and warns on factory clearance |
+| Creator frame guard & promotion | `--reset-zero`, `--promote-creator-frame N`, `--force-discard-creator-frames` | Scans `1..N.h5` by geometry/domain fingerprint (ignoring solver-only flags like `reset velocities`) before deleting shards; promotes `CreatorData/N` cleanly back to `0.h5` |
+| Kinematics | `--rpm`, `--speed`, `--geometry`, `--clockwise`, `--kinematic-attr` | Requires `--geometry` (or `--geometry ALL`) when multiple rotating bodies exist; preserves original HDF5 dtype |
 | Particle scaling | `--radius`, `--diameter-mm`, `--scale`, `--radius-material` | Recomputes single-sphere volume, mass, and inertia; scales multi-sphere child radii and local `pos` |
 | Factories | `--ball-count`, `--factory-mass`, `--factory-rate`, `--fill-duration` | `0` sets `enabled=0` safely; negative values fail with an error |
 | Materials & contacts | `--material-*`, `--interaction`, `--interaction-e/-sf/-rf` | Density edits sync single-sphere mass and inertia; matches `A~B` and `B~A` |
@@ -150,12 +176,14 @@ The legacy `scripts/edem_batch_from_xlsx.py` entry point and legacy two-species 
 
 ```text
 SKILL.md                         host-agnostic agent instructions
-scripts/edem_set_param.py        single-deck inspector, editor, and CSV template exporter
+scripts/edem_set_param.py        single-deck inspector, editor, geometry CLI, and CSV template exporter
+scripts/edem_geometry.py         STL/STEP loader, topology/normal validator, HDF5 mesh replacer, frame guard
 scripts/edem_batch.py            CSV/XLSX matrix to N decks plus .ps1/.sh queues
 scripts/edem_batch_from_xlsx.py  backward-compatible wrapper delegating to edem_batch.py
 examples/                        starter matrices (calibration, single-species, dual-media)
 tests/test_edem_deck_editor.py   synthetic HDF5 and .dfg core regression tests
-tests/test_cli_boundaries.py     direct edem_batch_from_xlsx.py and CLI boundary tests
+tests/test_cli_boundaries.py     edem_batch_from_xlsx.py direct and CLI boundary tests
+tests/test_geometry_replace.py   STL/STEP loading, winding fix, ID/TS0 sync, --geometry ALL, and frame guard tests
 ```
 
 Run tests locally (no EDEM installation required):

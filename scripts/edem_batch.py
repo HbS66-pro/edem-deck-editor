@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-Generic EDEM Batch Case Generator v0.1.0 (.csv / .xlsx -> N clean 0-second decks + solver queue)
+Generic EDEM Batch Case Generator v0.2.0 (.csv / .xlsx -> N clean 0-second decks + solver queue)
 
 Reads a declarative parameter matrix from CSV (stdlib, zero extra dependencies) or Excel
 (.xlsx via openpyxl), clones clean 0-second decks from a calibrated template, applies all
@@ -11,8 +11,8 @@ Bash (.sh) batch scripts for headless `edem -c` execution.
 Declarative column syntax (works for ANY EDEM deck, any number of species/factories/contacts):
   case_id                       Required case folder/file identifier (aliases: 工况编号, case, id)
   case_type / notes             Optional label for summary output
-  rpm | rpm:<geom>              Linear Rotation speed in r/min
-  speed_rad | speed_rad:<geom>  Linear Rotation speed in rad/s
+  rpm | rpm:<geom>              Linear Rotation speed in r/min (supports rpm:ALL)
+  speed_rad | speed_rad:<geom>  Linear Rotation speed in rad/s (supports speed_rad:ALL)
   kin:<geom>:<attr>             Any kinematic attribute (e.g. kin:Screen:amplitude)
   d_mm:<target>                 Particle diameter in mm (blank or <=0 safely skipped)
   r_m:<target>                  Particle radius in m (blank or <=0 safely skipped)
@@ -513,9 +513,11 @@ def _apply_case_to_h5(cd, case, args):
         elif kind == 'rf':
             esp.set_interaction_field(cd, [f"{target}={val}"], 'rollingFriction')
         elif kind == 'rpm':
-            esp.set_speed_rpm(cd, val, clockwise=args.clockwise, geom_filter=target)
+            gf = target if target is not None else getattr(args, 'geometry', None)
+            esp.set_speed_rpm(cd, val, clockwise=args.clockwise, geom_filter=gf)
         elif kind == 'speed_rad':
-            esp.set_speed_rad(cd, val, geom_filter=target)
+            gf = target if target is not None else getattr(args, 'geometry', None)
+            esp.set_speed_rad(cd, val, geom_filter=gf)
         elif kind == 'kin':
             esp.set_kinematic_attr(cd, [f"{target}={val}"])
         elif kind == 'periodic':
@@ -612,7 +614,7 @@ def _write_queue_scripts(out_dir, generated, args):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description='从 CSV / Excel 参数矩阵批量克隆生成 EDEM 0 秒工况 deck（v0.1.0 通用版）',
+        description='从 CSV / Excel 参数矩阵批量克隆生成 EDEM 0 秒工况 deck（v0.2.0 通用版）',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "常用示例:\n"
@@ -641,6 +643,8 @@ def main(argv=None):
                     help='自动搜索网格尺寸倍率 (R_min × factor，设为 0 则不自动覆盖网格)，默认 2.5')
     ap.add_argument('--periodic', nargs='+', metavar='AXIS=0|1',
                     help='对全部派生工况统一设置周期边界（如 --periodic z=0）；不传则保留母版设置')
+    ap.add_argument('--geometry', default=None, metavar='NAME',
+                    help='指定默认旋转几何名或 ALL（用于表格裸 rpm / speed_rad 列；不传时多旋转体仍报错保护）')
     ap.add_argument('--clockwise', action='store_true', help='按 +Z 正视顺时针方向设 rpm 角速度符号')
 
     # Queue script options

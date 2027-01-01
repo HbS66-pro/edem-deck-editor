@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-EDEM Deck Parameter Editor v0.1.0 (Generic Pre-Processing + Simulator .dfg Automation)
+EDEM Deck Parameter Editor v0.2.0 (Generic Pre-Processing + Geometry + .dfg Automation)
 
 Directly reads and writes Altair EDEM deck files (.dem + _data/0.h5 + .dfg) via h5py,
 bypassing GUI clicking and older edempy versions (<= 2022.2) that lack pre-processing
@@ -49,6 +49,11 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(errors='replace')
     except (AttributeError, ValueError):
         pass
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import edem_geometry as egeo  # noqa: E402
 
 TESTED_FILE_VERSIONS = {2622234}  # Altair EDEM 2022.1
 
@@ -118,8 +123,8 @@ def find_deck_files(deck_path):
     return deck_path, data_dir, h5_path, dfg_path
 
 
-def backup(deck_path, h5_path, dfg_path=None):
-    """Lightweight pre-edit backup of .dem, 0.h5, and .dfg (if present)."""
+def backup(deck_path, h5_path, dfg_path=None, extra_files=None):
+    """Lightweight pre-edit backup of .dem, 0.h5, .dfg, and optional extra shard files."""
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     base = os.path.basename(deck_path)[:-4]
     backup_dir = os.path.join(os.path.dirname(deck_path),
@@ -129,7 +134,13 @@ def backup(deck_path, h5_path, dfg_path=None):
     shutil.copy2(h5_path, backup_dir)
     if dfg_path and os.path.exists(dfg_path):
         shutil.copy2(dfg_path, backup_dir)
-    print(f"[BACKUP] 已备份 (.dem / 0.h5 / .dfg) 到: {backup_dir}")
+    extra_copied = 0
+    for ep in (extra_files or ()):
+        if ep and os.path.exists(ep):
+            shutil.copy2(ep, backup_dir)
+            extra_copied += 1
+    suffix = f" + {extra_copied} 个附加分片" if extra_copied else ""
+    print(f"[BACKUP] 已备份 (.dem / 0.h5 / .dfg{suffix}) 到: {backup_dir}")
     return backup_dir
 
 
@@ -165,11 +176,17 @@ def list_kinematics(creator):
     return result
 
 
-def find_rotating_geometry(creator, geom_filter=None):
-    """Locate a Linear Rotation kinematic, optionally filtered by geometry or kinematic name."""
+def find_rotating_geometries(creator, geom_filter=None):
+    """Locate one or all Linear Rotation kinematics.
+
+    Passing geom_filter='ALL' (case-insensitive) returns all rotating bodies.
+    Omitting geom_filter when multiple rotating bodies exist raises an error.
+    """
     rotations = [item for item in list_kinematics(creator) if item[4] == 'Linear Rotation']
     if not rotations:
-        return None, None
+        return []
+    if geom_filter and geom_filter.strip().upper() == 'ALL':
+        return [(it[0], it[2]) for it in rotations]
     if geom_filter:
         hits = [
             item for item in rotations
@@ -181,11 +198,21 @@ def find_rotating_geometry(creator, geom_filter=None):
         if len(hits) > 1:
             avail = [f"{it[1]}/{it[3]} (GG/{it[0]}/Kin/{it[2]})" for it in hits]
             sys.exit(f"[ERROR] '{geom_filter}' 匹配到多个旋转运动学: {avail}，请写 '几何名/运动名'。")
-        return hits[0][0], hits[0][2]
+        return [(hits[0][0], hits[0][2])]
     if len(rotations) > 1:
         avail = [f"{it[1]} ({it[3]})" for it in rotations]
-        sys.exit(f"[ERROR] 检测到多个 Linear Rotation 几何: {avail}，请用 --geometry 指定目标。")
-    return rotations[0][0], rotations[0][2]
+        sys.exit(f"[ERROR] 检测到多个 Linear Rotation 几何: {avail}，请用 --geometry 指定目标（或传 --geometry ALL 全部同步修改）。")
+    return [(rotations[0][0], rotations[0][2])]
+
+
+def find_rotating_geometry(creator, geom_filter=None):
+    """Locate a single Linear Rotation kinematic, optionally filtered by geometry or kinematic name."""
+    if geom_filter and geom_filter.strip().upper() == 'ALL':
+        sys.exit("[ERROR] find_rotating_geometry 仅支持单目标；批量请调用 find_rotating_geometries。")
+    hits = find_rotating_geometries(creator, geom_filter=geom_filter)
+    if not hits:
+        return None, None
+    return hits[0]
 
 
 def find_mill_geometry(creator):
@@ -351,7 +378,7 @@ def cmd_list(deck_path):
 
     with open_h5(h5_path, 'r', label=h5_path) as f:
         cd = get_creator(f, h5_path)
-        print("======== EDEM Deck 参数一览 (v0.1.0) ========")
+        print("======== EDEM Deck 参数一览 (v0.2.0) ========")
         ver_note = "已验证基线 ✅" if file_ver in TESTED_FILE_VERSIONS else "未实测版本 ⚠️ 写入前请保留备份并核对"
         print(f"[文件状态] file_version={file_ver} ({ver_note}) | num_timesteps={num_ts}, 历史分片数={len(extra_h5)} "
               f"{'(干净0秒态 ✅)' if num_ts <= 1 and len(extra_h5) == 0 else '(含已求解时间步 ⚠️ 改参后需重置或 Rewind)'}")
@@ -548,40 +575,40 @@ def export_template_csv(deck_path, out_csv):
 # ---------------------------------------------------------------- Mutation functions
 
 def set_speed_rad(creator, value, geom_filter=None):
-    gk, kk = find_rotating_geometry(creator, geom_filter=geom_filter)
-    if gk is None:
+    targets = find_rotating_geometries(creator, geom_filter=geom_filter)
+    if not targets:
         sys.exit("[ERROR] 找不到旋转几何（没有 Linear Rotation 运动学）。")
-    node = creator[f'GeometryGroups/{gk}/Kinematics/{kk}']
-    gname = _dec(creator[f'GeometryGroups/{gk}'].attrs.get('name', b''))
-    old = float(node.attrs['initial angular velocity'])
-    node.attrs['initial angular velocity'] = np.float64(value)
     rpm = float(value) * 60.0 / (2.0 * math.pi)
-    print(f"[OK] 几何 '{gname}' 转速 {old:.6f} -> {float(value):.6f} rad/s ({rpm:.2f} r/min)")
+    for gk, kk in targets:
+        node = creator[f'GeometryGroups/{gk}/Kinematics/{kk}']
+        gname = _dec(creator[f'GeometryGroups/{gk}'].attrs.get('name', b''))
+        old = float(node.attrs['initial angular velocity'])
+        node.attrs['initial angular velocity'] = np.float64(value)
+        print(f"[OK] 几何 '{gname}' 转速 {old:.6f} -> {float(value):.6f} rad/s ({rpm:.2f} r/min)")
 
 
 def set_speed_rpm(creator, rpm_val, clockwise=False, geom_filter=None):
-    gk, kk = find_rotating_geometry(creator, geom_filter=geom_filter)
-    if gk is None:
+    targets = find_rotating_geometries(creator, geom_filter=geom_filter)
+    if not targets:
         sys.exit("[ERROR] 找不到旋转几何（没有 Linear Rotation 运动学）。")
-    node = creator[f'GeometryGroups/{gk}/Kinematics/{kk}']
-    gname = _dec(creator[f'GeometryGroups/{gk}'].attrs.get('name', b''))
-    old = float(node.attrs['initial angular velocity'])
     mag = abs(float(rpm_val)) * 2.0 * math.pi / 60.0
-
-    if float(rpm_val) < 0:
-        sign = -1.0
-    elif clockwise:
-        dz = 1.0
-        if 'start point' in node and 'end point' in node:
-            dz = float(node['end point'][()]['xyz'][2] - node['start point'][()]['xyz'][2])
-        sign = -1.0 if dz >= 0 else 1.0
-    else:
-        sign = -1.0 if old < 0 else 1.0
-
-    new_omega = sign * mag
-    node.attrs['initial angular velocity'] = np.float64(new_omega)
-    print(f"[OK] 几何 '{gname}' 转速 {old:.6f} -> {new_omega:.6f} rad/s (目标 {rpm_val} r/min"
-          f"{', +Z正视顺时针' if clockwise else ''})")
+    for gk, kk in targets:
+        node = creator[f'GeometryGroups/{gk}/Kinematics/{kk}']
+        gname = _dec(creator[f'GeometryGroups/{gk}'].attrs.get('name', b''))
+        old = float(node.attrs['initial angular velocity'])
+        if float(rpm_val) < 0:
+            sign = -1.0
+        elif clockwise:
+            dz = 1.0
+            if 'start point' in node and 'end point' in node:
+                dz = float(node['end point'][()]['xyz'][2] - node['start point'][()]['xyz'][2])
+            sign = -1.0 if dz >= 0 else 1.0
+        else:
+            sign = -1.0 if old < 0 else 1.0
+        new_omega = sign * mag
+        node.attrs['initial angular velocity'] = np.float64(new_omega)
+        print(f"[OK] 几何 '{gname}' 转速 {old:.6f} -> {new_omega:.6f} rad/s (目标 {rpm_val} r/min"
+              f"{', +Z正视顺时针' if clockwise else ''})")
 
 
 def set_kinematic_attr(creator, specs):
@@ -1018,11 +1045,31 @@ def set_model(creator, category, model_name, enable):
     print(f"[OK] {category} 启用顺序 {order} -> {verify}")
 
 
-def reset_deck_to_zero(deck_path, data_dir):
-    """Remove solved timestep shards (1..N.h5) and reset .dem num timesteps to 1."""
+def reset_deck_to_zero(deck_path, data_dir, force_discard=False):
+    """Remove solved timestep shards (1..N.h5) and reset .dem num timesteps to 1.
+
+    Refuses to discard shards that carry modified CreatorData/{k} geometry/domain
+    unless force_discard=True.
+    """
+    h5_0_path = os.path.join(data_dir, '0.h5')
+    if not force_discard and os.path.exists(h5_0_path):
+        modified = egeo.detect_modified_creator_frames(data_dir, h5_0_path)
+        if modified:
+            lines = []
+            for item in modified:
+                summary = '; '.join(item['diffs'])
+                lines.append(f"  - {item['frame']}.h5 (CreatorData/{item['creator_key']}): {summary}")
+            latest = modified[-1]['frame']
+            sys.exit(
+                "[ERROR] 检测到非零帧中含有与 0.h5 不同的 CreatorData 几何/域定义，"
+                "直接 --reset-zero 会丢失新几何！\n"
+                + "\n".join(lines)
+                + f"\n        请改用: --promote-creator-frame {latest}"
+                + "\n        若确实要丢弃这些非零帧变更，请显式附加 --force-discard-creator-frames。"
+            )
     removed = 0
     for fn in os.listdir(data_dir):
-        if fn.endswith('.h5') and fn != '0.h5':
+        if fn.lower().endswith('.h5') and fn != '0.h5':
             os.remove(os.path.join(data_dir, fn))
             removed += 1
     with open_h5(deck_path, 'a', label=deck_path) as fd:
@@ -1035,14 +1082,16 @@ def reset_deck_to_zero(deck_path, data_dir):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description='EDEM deck 参数修改工具 v0.1.0（通用前处理 + .dfg 自动化）',
+        description='EDEM deck 参数修改工具 v0.2.0（通用前处理 + 无头几何替换 + .dfg 自动化）',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "常用示例:\n"
             "  python scripts/edem_set_param.py ./cases/template.dem --list\n"
             "  python scripts/edem_set_param.py ./cases/template.dem --export-template-csv ./cases/matrix.csv\n"
-            "  python scripts/edem_set_param.py ./cases/case.dem --geometry Drum --rpm 40 --clockwise \\\n"
+            "  python scripts/edem_set_param.py ./cases/case.dem --geometry ALL --rpm 40 --clockwise \\\n"
             "      --diameter-mm 18 --radius-material Ore --interaction-sf \"Ore~Wall=0.45\" --timestep 5e-6\n"
+            "  python scripts/edem_set_param.py ./cases/case.dem --replace-geometry Drum=./cad/drum.step \\\n"
+            "      --geom-units mm --periodic z=0 --reset-zero\n"
         ),
     )
     ap.add_argument('deck', help='.dem 文件路径')
@@ -1051,9 +1100,25 @@ def main(argv=None):
     ap.add_argument('--export-template-csv', metavar='PATH',
                     help='按当前 deck 结构导出通用参数矩阵 CSV 模板（供 edem_batch.py 使用）')
 
+    # Geometry replacement & creator-frame promotion
+    ap.add_argument('--replace-geometry', nargs='+', metavar='GEOM=PATH',
+                    help='替换指定几何的三角网（支持 .stl / .step / .stp，可加 #SolidName；可一次传多项）')
+    ap.add_argument('--geom-units', choices=['mm', 'm'], default='mm',
+                    help='输入网格坐标单位（默认 mm，自动 ×1e-3 转米写入 EDEM）')
+    ap.add_argument('--mesh-tol', type=float, default=0.5,
+                    help='.step 线性离散容差（单位同 --geom-units，默认 0.5）')
+    ap.add_argument('--mesh-angle', type=float, default=0.2618,
+                    help='.step 角度离散容差（rad，默认 0.2618 ≈ 15°）')
+    ap.add_argument('--no-auto-domain', action='store_true',
+                    help='关闭替换几何后的 Domain 自动向外扩展')
+    ap.add_argument('--promote-creator-frame', type=int, metavar='FRAME_IDX',
+                    help='将 N.h5 的 CreatorData/N 几何与 Domain 提升回 0.h5，定点同步 TS0 后安全归零')
+    ap.add_argument('--force-discard-creator-frames', action='store_true',
+                    help='允许 --reset-zero 显式丢弃非零帧中的 CreatorData 变更')
+
     # Kinematics
     ap.add_argument('--geometry', metavar='NAME',
-                    help='配合 --speed / --rpm，指定目标旋转几何名（多转动件时必填）')
+                    help='配合 --speed / --rpm，指定目标旋转几何名，或传 ALL 同步修改全部旋转几何（多转动件时必填）')
     ap.add_argument('--speed', type=float, help='改旋转几何角速度 (rad/s)')
     ap.add_argument('--rpm', type=float, help='按工程转速 (r/min) 改旋转几何角速度')
     ap.add_argument('--clockwise', action='store_true',
@@ -1123,6 +1188,13 @@ def main(argv=None):
         _parse_number(args.sim_time, '--sim-time', positive=True)
     if args.threads is not None and args.threads <= 0:
         sys.exit(f"[ERROR] --threads 必须为正整数，当前: {args.threads}")
+    if args.promote_creator_frame is not None and args.reset_zero:
+        sys.exit("[ERROR] --promote-creator-frame 与 --reset-zero 互斥（前者已自带安全归零）。")
+    if args.promote_creator_frame is not None and args.promote_creator_frame <= 0:
+        sys.exit(f"[ERROR] --promote-creator-frame 必须为正整数帧号，当前: {args.promote_creator_frame}")
+    if args.replace_geometry:
+        _parse_number(args.mesh_tol, '--mesh-tol', positive=True)
+        _parse_number(args.mesh_angle, '--mesh-angle', positive=True)
 
     deck_path, data_dir, h5_path, dfg_path = find_deck_files(args.deck)
 
@@ -1140,16 +1212,138 @@ def main(argv=None):
         return
 
     # Pre-validate HDF5 readability before creating a backup or mutating anything
-    with open_h5(deck_path, 'r', label=deck_path):
-        pass
+    with open_h5(deck_path, 'r', label=deck_path) as fd:
+        num_ts = int(fd.attrs.get('num timesteps', 1))
     with open_h5(h5_path, 'r', label=h5_path) as f:
         get_creator(f, h5_path)
 
-    if not args.no_backup:
-        backup(deck_path, h5_path, dfg_path)
+    # Pre-validate --replace-geometry specs and require clean t=0 deck (unless resetting/promoting)
+    parsed_geom_replacements = []
+    if args.replace_geometry:
+        if not args.reset_zero and args.promote_creator_frame is None:
+            shards = egeo._list_shard_files(data_dir)
+            if num_ts > 1 or shards:
+                sys.exit(
+                    f"[ERROR] deck 当前非干净 t=0 单帧态 (num_timesteps={num_ts}, 额外分片={len(shards)})。\n"
+                    f"        --replace-geometry 拒绝直接覆盖多帧 deck 的 0.h5。\n"
+                    f"        请联用 --reset-zero，或若新几何在非零帧中请先用 --promote-creator-frame N。"
+                )
+        for spec in args.replace_geometry:
+            g_name, sep, path_spec = spec.partition('=')
+            if not sep or not g_name.strip() or not path_spec.strip():
+                sys.exit(f"[ERROR] --replace-geometry 格式应为 '几何名=网格路径'，当前: {spec!r}")
+            g_name, path_spec = g_name.strip(), path_spec.strip()
+            try:
+                parts = egeo.load_mesh_file(
+                    path_spec,
+                    units=args.geom_units,
+                    mesh_tol=args.mesh_tol,
+                    mesh_angle=args.mesh_angle,
+                )
+                mesh_data = egeo.build_combined_mesh(parts)
+            except (FileNotFoundError, ValueError, RuntimeError) as exc:
+                sys.exit(f"[ERROR] 加载/校验几何 '{g_name}' 失败 ({path_spec}): {exc}")
+            parsed_geom_replacements.append((g_name, path_spec, mesh_data))
 
-    if args.reset_zero:
-        reset_deck_to_zero(deck_path, data_dir)
+    extra_backup = None
+    if args.promote_creator_frame is not None:
+        shard_path = os.path.join(data_dir, f'{args.promote_creator_frame}.h5')
+        if not os.path.isfile(shard_path):
+            mods = egeo.detect_modified_creator_frames(data_dir, h5_path)
+            hint = f" 检测到的变更帧: {[m['frame'] for m in mods]}" if mods else ""
+            sys.exit(f"[ERROR] 找不到帧分片文件: {shard_path}。{hint}")
+        ckey = str(args.promote_creator_frame)
+        with open_h5(shard_path, 'r', label=shard_path) as fn:
+            if 'CreatorData' not in fn or ckey not in fn['CreatorData']:
+                avail = list(fn['CreatorData'].keys()) if 'CreatorData' in fn else []
+                mods = egeo.detect_modified_creator_frames(data_dir, h5_path)
+                hint = f" 其他含几何变更的帧: {[m['frame'] for m in mods]}" if mods else ""
+                sys.exit(
+                    f"[ERROR] {shard_path} 中不包含 'CreatorData/{ckey}'（可用子键: {avail}）。{hint}"
+                )
+            if 'GeometryGroups' not in fn[f'CreatorData/{ckey}']:
+                sys.exit(f"[ERROR] {shard_path} 的 CreatorData/{ckey} 缺少 GeometryGroups。")
+        extra_backup = [shard_path]
+
+    # Pre-validate target geometry names BEFORE creating backups or deleting shards
+    if parsed_geom_replacements:
+        if args.promote_creator_frame is not None:
+            check_h5_path = os.path.join(data_dir, f'{args.promote_creator_frame}.h5')
+            check_group_path = f'CreatorData/{args.promote_creator_frame}'
+        else:
+            check_h5_path = h5_path
+            check_group_path = 'CreatorData/0'
+        with open_h5(check_h5_path, 'r', label=check_h5_path) as cf:
+            check_cd = cf[check_group_path]
+            for g_name, _, _ in parsed_geom_replacements:
+                try:
+                    egeo._find_target_geometry_key(check_cd, g_name)
+                except ValueError as exc:
+                    sys.exit(f"[ERROR] 预校验目标几何失败: {exc}")
+
+    backup_dir = None
+    if not args.no_backup:
+        backup_dir = backup(deck_path, h5_path, dfg_path, extra_files=extra_backup)
+
+    def _rollback_from_backup():
+        if not backup_dir or not os.path.isdir(backup_dir):
+            return
+        for orig_p in (deck_path, h5_path):
+            bak_p = os.path.join(backup_dir, os.path.basename(orig_p))
+            if os.path.exists(bak_p):
+                shutil.copy2(bak_p, orig_p)
+        print(f"[ROLLBACK] 写入失败，已从备份恢复 .dem / 0.h5: {backup_dir}")
+
+    if args.promote_creator_frame is not None:
+        try:
+            pres = egeo.promote_creator_frame(deck_path, data_dir, h5_path, args.promote_creator_frame)
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            _rollback_from_backup()
+            sys.exit(f"[ERROR] 提升 CreatorData/{args.promote_creator_frame} 失败: {exc}")
+        print(
+            f"[OK] 已将 CreatorData/{pres['frame']} 提升至 0.h5: "
+            f"变更几何={pres['changed_keys']}, 未变几何(保留TS0偏移)={pres['unchanged_keys']}, "
+            f"新增={pres['added_keys']}, 删除={pres['removed_keys']}, "
+            f"Domain更新={pres['domain_updated']}, 清理分片={pres['removed_shards']} 个, "
+            f"num_timesteps {pres['old_num_timesteps']} -> 1"
+        )
+    elif args.reset_zero:
+        reset_deck_to_zero(deck_path, data_dir, force_discard=args.force_discard_creator_frames)
+
+    if parsed_geom_replacements:
+        try:
+            with open_h5(h5_path, 'a', label=h5_path) as f:
+                for g_name, path_spec, mesh_data in parsed_geom_replacements:
+                    res = egeo.replace_geometry_in_h5(
+                        f, g_name, mesh_data, auto_domain=(not args.no_auto_domain)
+                    )
+                    flip_note = " (已自动翻转内翻法线)" if res['flipped'] else ""
+                    print(
+                        f"[OK] 几何 '{res['name']}' (GG/{res['gk']}) 已替换 <- {os.path.basename(path_spec)}: "
+                        f"tris {res['old_tris']} -> {res['new_tris']}, verts={res['n_verts']}, "
+                        f"closed={res['closed']}, area={res['surface_magnitude']:.6f} m^2, "
+                        f"vol={res['enclosed_magnitude']:.8f} m^3{flip_note}"
+                    )
+                    print(
+                        f"     global vid={res['vid_range'][0]}..{res['vid_range'][1]}, "
+                        f"tid={res['tid_range'][0]}..{res['tid_range'][1]}, "
+                        f"origin {res['old_origin']} -> [0.0, 0.0, 0.0], TS0同步={res['ts_synced']}"
+                    )
+                    if res['kin_summary']:
+                        for ks in res['kin_summary']:
+                            print(f"     保留运动学: {ks}")
+                    dinfo = res['domain_info']
+                    if dinfo and dinfo['changed']:
+                        print(
+                            f"[OK] Domain 已自动外扩: "
+                            f"min {dinfo['old_min'].round(5).tolist()} -> {dinfo['new_min'].round(5).tolist()}, "
+                            f"max {dinfo['old_max'].round(5).tolist()} -> {dinfo['new_max'].round(5).tolist()}"
+                        )
+                    for w in res['warnings']:
+                        print(w)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _rollback_from_backup()
+            sys.exit(f"[ERROR] 替换几何失败: {exc}")
 
     with open_h5(h5_path, 'a', label=h5_path) as f:
         cd = get_creator(f, h5_path)

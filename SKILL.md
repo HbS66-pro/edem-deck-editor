@@ -5,13 +5,13 @@ description: 通过 h5py 直接读写 Altair EDEM 2020–2022.2 的 deck 文件�
 
 # EDEM Deck 参数编辑器（通用前处理 + 批量矩阵自动化）
 
-> 版本 **v0.1.0** ｜ 实测基线 Altair EDEM 2022.1（HDF5 `file version = 2622234`，`.dfg` `file-version = 30.0.3`）
+> 版本 **v0.2.0** ｜ 实测基线 Altair EDEM 2022.1（HDF5 `file version = 2622234`，`.dfg` `file-version = 30.0.3`）
 > 适用范围：EDEM 2020 – 2022.2（无官方前处理写入 API；EDEM ≥ 2022.3 建议优先使用官方 `edempy` Deck Editing API）
 
 ## 脚本定位与环境约定（跨端通用）
 
 - **脚本目录**：本技能同目录下的 `scripts/`（记作 `<SKILL_DIR>/scripts/`）。**调用时请基于本 `SKILL.md` 所在目录拼出脚本绝对路径**，不要假设当前工作目录在技能目录内。
-- **Python 解释器**：Python 3.8+，需 `h5py`、`numpy`（仅读写 `.xlsx` 时需 `openpyxl`，`.csv` 零额外依赖）。在 Windows 上若裸 `python` 指向 Microsoft Store 占位程序，改用 Conda / venv 解释器绝对路径。
+- **Python 解释器**：Python 3.8+，需 `h5py`、`numpy`（可选：`openpyxl` 用于 `.xlsx`；`build123d` / `OCP` 用于 `--replace-geometry` 读取 `.step`/`.stp`，`.stl` 零额外依赖）。在 Windows 上若裸 `python` 指向 Microsoft Store 占位程序，改用 Conda / venv 解释器绝对路径。
 - **求解器路径（可选）**：仅执行生成的控制台排队脚本时需要 `edem.exe` / `edem`，通过环境变量 `EDEM_BIN` 传入，脚本内不硬编码安装目录。
 
 ```powershell
@@ -47,14 +47,16 @@ my_sim_data/                    ← 数据文件夹（必须与 .dem 同名同�
 
 | 修改项 | CLI 选项 | 联动与防呆 |
 |---|---|---|
-| 旋转转速 | `--rpm 40 --clockwise` 或 `--speed 4.19`（多转动件加 `--geometry Name`） | 自动校验唯一性；多转动件不猜，提示指定 `--geometry` |
+| 无头几何替换 | `--replace-geometry "Drum=./cad/drum.step"`（配合 `--geom-units`、`--mesh-tol`、`--mesh-angle`、`--no-auto-domain`） | 支持二进制/ASCII `.stl` 与 `.step/.stp`（支持 `#SolidName`）；自动焊接、检查流形与法线、内翻自纠、全局 ID 无冲突分配、定点重置目标几何 `TS0` 变换（保留工厂偏移）、`Domain` 只扩不缩并报警工厂越界 |
+| 非零帧守卫与提升 | `--promote-creator-frame 600`、`--reset-zero`（可选 `--force-discard-creator-frames`） | `--reset-zero` 清理前按几何/域指纹扫描 `1..N.h5`，防误删非零帧导入的新几何；`--promote-creator-frame` 安全提升回 `0.h5` 并归零 |
+| 旋转转速 | `--rpm 40 --clockwise` 或 `--speed 4.19`（多转动件加 `--geometry Name` 或 `--geometry ALL`） | 自动校验唯一性；多转动件不猜，提示指定 `--geometry` 或 `ALL` |
 | 任意运动学属性 | `--kinematic-attr "Screen:amplitude=0.005" "Drum:start time=0.2"` | 保持原 HDF5 dtype，支持平动/振动/起止时间等 |
 | 粒径 / 缩放 | `--diameter-mm 18` / `--radius 0.009` / `--scale 1.2`（配合 `--radius-material`） | 单球自动重算 `raw volume/mass/inertia`；多球等比缩放子球 `pos` 并提示 `--particle-properties` |
 | 工厂数量 / 质量 | `--ball-count "Fac=500"` / `--factory-mass "Fac=5.0"`（配合 `--fill-duration`） | 传 `0` 自动设 `enabled=0` 安全停用；支持 `--factory-rate` 与 `--factory-type` |
 | 材料属性 | `--material-density` / `--material-shear` / `--material-poisson` | **改密度时自动联动重算对应单球颗粒的 `raw mass` 和 `raw inertia`** |
 | 接触参数 | `--interaction "A~B=e,sf,rf"` 或单项 `--interaction-e` / `-sf` / `-rf` | 支持 `A~B` 与 `B~A` 双向匹配，单项修改不覆盖另外两项 |
 | 域、周期、重力、模型 | `--domain-min/max`、`--periodic z=0`、`--gravity 0,-9.81,0`、`--model-enable/disable` | 启停 `Standard Rolling Friction` 同步 `@enable rolling friction` 属性 |
-| 求解器 `.dfg` 与归零 | `--timestep`、`--cell-size`、`--track-collisions`、`--save-interval`、`--sim-time`、`--threads`、`--reset-zero` | `--reset-zero` 清理 `1..N.h5` 并将 `num timesteps` 置 1 |
+| 求解器 `.dfg` 与归零 | `--timestep`、`--cell-size`、`--track-collisions`、`--save-interval`、`--sim-time`、`--threads`、`--reset-zero` | `--reset-zero` 清理 `1..N.h5`（先检测非零帧 `CreatorData` 变更防误删）并将 `num timesteps` 置 1 |
 
 ### 第 3 步：从任意 deck 导出模板并批量派生（CSV / XLSX）
 
